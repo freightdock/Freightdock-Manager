@@ -327,7 +327,9 @@ Built 2026-11-13 (plan 4.6, 5.2, 7.1, 8), the first slice; the README's "Shared 
        fenced, its writer stopped and run on another worker.
 6. [x] Tried by hand with a real NFS export (2026-11-13), as a `path` storage: a volume for many was written from two
        workers and each saw the other's files; a volume for one moved between them handing over the same file, never
-       two writers.
+       two writers. The storage step tried by hand on a worker that mounts the export itself (`nfs` storage): cut off
+       from the managers only, it fenced, its writer stopped and the export was unmounted before the managers presumed
+       it fenced; back, it was authorized, mounted the export again and its writer went on.
 7. [x] The UI: storage on the Cluster page (added and removed by an Administrator), volumes and their holders on the
        stacks page, the volumes on storage in the deployer ("Cluster" 21).
 8. [ ] Left for later: storage health reported by the workers, read-only remounts, SMB, block storage and the
