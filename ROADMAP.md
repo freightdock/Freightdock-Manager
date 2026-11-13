@@ -169,8 +169,8 @@ Ranked inside the goal:
        a restarted worker starts fenced, but a host frozen as a whole (kernel, not the agent) is only covered by
        the reboot step or an external provider.
 4. [x] After a reboot: no managed workload starts until the managers authorize it (the hello's fencing state).
-5. [x] External fencing provider; Proxmox as the first (per node labels, pinned certificate, token from a file). A real
-       power-off waits for a Proxmox API token.
+5. [x] External fencing provider; Proxmox as the first (per node labels, pinned certificate, token from a file). A
+       real power-off waits for a Proxmox API token.
 
 ## G7: Failure detection and stateless recovery
 
@@ -264,11 +264,11 @@ address across nodes later.
        connections (one not heard of yet still does). A workload off the overlay (all 254 stack networks taken)
        keeps Docker's publishing and holds its port on its node.
 3. [x] Floating external IPs: an address given to the cluster (`freightdock-manager floating add <address>`,
-       `/v1/floating`), held by one worker at a time (`FloatingHeld`, refused while the holder may still answer), given
-       by the leader to the healthy worker at rest holding fewest, moved only once its holder is fenced. The worker
-       puts it on `fd-ext` and announces it with a gratuitous ARP; a node being fenced is sent none, and a worker that
-       fences itself takes them off first. Every published port answers on it. In the UI: a card on the Cluster page,
-       each address with its holder, added and removed by an Administrator.
+       `/v1/floating`), held by one worker at a time (`FloatingHeld`, refused while the holder may still answer),
+       given by the leader to the healthy worker at rest holding fewest, moved only once its holder is fenced. The
+       worker puts it on `fd-ext` and announces it with a gratuitous ARP; a node being fenced is sent none, and a
+       worker that fences itself takes them off first. Every published port answers on it. In the UI: a card on the
+       Cluster page, each address with its holder, added and removed by an Administrator.
 4. [ ] Later: the client's address kept for connections forwarded to another node (policy routing on the replies).
 5. [x] The pool (owner, 2026-11-13): a stack picks an address and port from the pool for a service, outside its
        Compose file, a port unique per address (two stacks share 443 on two addresses); a pool address answers only
@@ -278,6 +278,13 @@ address across nodes later.
              `stack expose`, `stack ps` says how each service is reached.
        - [x] The UI: "Reached from outside" per stack (pool, every worker, internal only), the exposures editor, what
              each pool address exposes ("Cluster" 17).
+6. [x] Only the pool and inside (owner, 2026-11-13: "it should only be accessable via the ip pool adresses and
+       internally"): a Compose `ports:` opens nothing anywhere (no mesh rule, no Docker publishing) but for the
+       managers' own UI stack; it is what the file asks for, offered by the UI as an exposure on a free pool address.
+       The cross-stack port check went with it. Pool ranges (`192.0.2.10-20`, a prefix), an unused address not
+       announced. A stack runs on the nodes chosen for it (`Stack.nodes`, `stack deploy --on`), moved there when the
+       choice changes; a deploy takes its exposures too, checked whole; `POST /v1/stack-check` answers what a deploy
+       would do. In the UI: the deployer page, search and filters ("Cluster" 19, 20).
 
 ## Open questions for the owner
 
