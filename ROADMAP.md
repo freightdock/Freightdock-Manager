@@ -181,6 +181,11 @@ Ranked inside the goal:
 5. [x] External fencing provider; Proxmox as the first (per node labels, pinned certificate, token from a file). Tried
        by hand against a real Proxmox VE: a worker cut off was powered off by Proxmox and fenced, verified, well
        before the self-fencing path would have; started again, it was authorized and at rest.
+6. [x] Every setting from the UI (owner, 2026-11-13): the timings, fencing and the Proxmox provider are the cluster's
+       replicated settings (`SettingsSet`, `/v1/settings`, CLI `settings`), each over a manager's own variable; the
+       workers take new timers on the same stream. The UI's Integrations page ("Cluster" 23). Tried by hand: timers
+       changed live on the workers, the Proxmox provider moved from the managers' files into the settings (files
+       removed), and a worker fenced through it, verified.
 
 ## G7: Failure detection and stateless recovery
 
