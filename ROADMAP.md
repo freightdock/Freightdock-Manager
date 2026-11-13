@@ -178,8 +178,9 @@ Ranked inside the goal:
        a restarted worker starts fenced, but a host frozen as a whole (kernel, not the agent) is only covered by
        the reboot step or an external provider.
 4. [x] After a reboot: no managed workload starts until the managers authorize it (the hello's fencing state).
-5. [x] External fencing provider; Proxmox as the first (per node labels, pinned certificate, token from a file). A
-       real power-off waits for a Proxmox API token.
+5. [x] External fencing provider; Proxmox as the first (per node labels, pinned certificate, token from a file). Tried
+       by hand against a real Proxmox VE: a worker cut off was powered off by Proxmox and fenced, verified, well
+       before the self-fencing path would have; started again, it was authorized and at rest.
 
 ## G7: Failure detection and stateless recovery
 
@@ -319,8 +320,9 @@ Built 2026-11-13 (plan 4.6, 5.2, 7.1, 8), the first slice; the README's "Shared 
        does. Fencing unmounts the node's NFS storage at N+X.
 5. [x] Tried by hand with a `path` storage: moves both ways handed over with no overlap, and a worker cut off was
        fenced, its writer stopped and run on another worker.
-6. [ ] Tried with a real NFS export: the workers need to see it (a bind mount into each worker as a `path` storage, or
-       NFS mounting allowed).
+6. [x] Tried by hand with a real NFS export (2026-11-13), as a `path` storage: a volume for many was written from two
+       workers and each saw the other's files; a volume for one moved between them handing over the same file, never
+       two writers.
 7. [x] The UI: storage on the Cluster page (added and removed by an Administrator), volumes and their holders on the
        stacks page, the volumes on storage in the deployer ("Cluster" 21).
 8. [ ] Left for later: storage health reported by the workers, read-only remounts, SMB, block storage and the
