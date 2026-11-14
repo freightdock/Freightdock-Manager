@@ -377,7 +377,10 @@ Scoped 2026-11-14 against the plan's phase 11. Much of it came with the earlier 
 5. [x] Redfish fencing (2026-11-14, `redfish.rs`): a node labelled `fence.provider=redfish` is powered off through
        its BMC (`ForceOff`, pinned certificate, one cluster account in the settings) and fenced once the BMC says its
        power is off. Tried only against a fake BMC in the tests.
-6. [ ] Replicated storage and Ceph: need disks or a Ceph cluster to try it on (open question 9).
+6. [~] Replicated storage and Ceph (2026-11-14). A `cephfs` storage (`ceph.rs` on both sides): the worker's kernel
+       mounts it (mount(2), the key in the call only), its keys kept apart and filled into a command as it is sent,
+       and a fenced node's mounts evicted by the leader through a `CephCommand` (the `ceph` CLI in the Ceph image on
+       a healthy worker), so Ceph blocklists them. Tried by hand: a writer cut off from the managers stopped, a stray writer holding the mount stopped at the forced unmount (CephFS aborts the session), the writer ran on another node once the managers presumed its node fenced, and the fenced node's clients were evicted (the first worker asked had to pull the image; the retry on another was quick). Left: Ceph made from the UI (pick workers and disks; cephadm on the nodes).
 
 ## Open questions for the owner
 
@@ -394,4 +397,5 @@ Scoped 2026-11-14 against the plan's phase 11. Much of it came with the earlier 
 7. ~~The deployer's suggested pool address~~ Answered 2026-11-13: a Compose port is offered as an exposure on a free
    pool address, as built ("i think thats fine").
 8. ~~Storage for G11~~ Given 2026-11-13: an NFS export to try it on.
-9. Replicated storage or Ceph (G12.6): worth building now? It needs extra disks or a Ceph cluster; until then, shared storage is NFS or a shared directory.
+9. ~~Replicated storage or Ceph (G12.6)~~ Answered 2026-11-14: yes, and Ceph
+   set up from the UI too (select the workers and disks).
