@@ -377,12 +377,13 @@ Scoped 2026-11-14 against the plan's phase 11. Much of it came with the earlier 
 5. [x] Redfish fencing (2026-11-14, `redfish.rs`): a node labelled `fence.provider=redfish` is powered off through
        its BMC (`ForceOff`, pinned certificate, one cluster account in the settings) and fenced once the BMC says its
        power is off. Tried only against a fake BMC in the tests.
-6. [~] Replicated storage and Ceph (2026-11-14). A `cephfs` storage (`ceph.rs` on both sides): the worker's kernel
+6. [x] Replicated storage and Ceph (2026-11-14). A `cephfs` storage (`ceph.rs` on both sides): the worker's kernel
        mounts it (mount(2), the key in the call only), its keys kept apart and filled into a command as it is sent,
        and a fenced node's mounts evicted by the leader through a `CephCommand` (the `ceph` CLI in the Ceph image on
        a healthy worker), so Ceph blocklists them. Tried by hand: a writer cut off from the managers stopped, a stray writer holding the mount stopped at the forced unmount (CephFS aborts the session), the writer ran on another node once the managers presumed its node fenced, and the fenced node's clients were evicted (the first worker asked had to pull the image; the retry on another was quick). Ceph made by the managers (`CephSetup`, `Cephadm` steps on the workers, the disks
        each node offers): tried by hand, all steps done the first time, the storage
-       made from the keys step and a writer running on it. Left: the UI for it.
+       made from the keys step and a writer running on it. The UI does it from its Integrations page: torn down and set
+       up again from there by ticking the disks, the same steps done, the writer running on it again.
 
 ## Open questions for the owner
 
