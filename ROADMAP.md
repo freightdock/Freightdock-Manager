@@ -162,12 +162,15 @@ Ranked inside the goal:
        service kept apart, host ports, reservations against the node's CPUs and memory; limits on the container.
        A deploy moves a workload whose node no longer meets its constraints.
 3. [x] HA flag (`x-freightdock: {ha: false}` pins) beside the replica count, kept in the state; G7 acts on it.
-4. [x] Re-placing by itself when a node no longer qualifies (2026-11-13: the leader's `replace_round`,
-       `StackPlaced`; a service with nowhere to go stays and holds back nothing else); anti-affinity between services
-       (`x-freightdock.apart`, of the stack or another, both ways). Tried by hand: a label swap moved the workloads, and one kept off a node by `apart` stayed.
+4. [x] Re-placing by itself when a node no longer qualifies (2026-11-13: the leader's `replace_round`, `StackPlaced`; a
+       service with nowhere to go stays and holds back nothing else); anti-affinity between services
+       (`x-freightdock.apart`, of the stack or another, both ways). Tried by hand: a label swap moved the workloads,
+       and one kept off a node by `apart` stayed.
 5. [x] A move waits for the old copy to stop (2026-11-13), as Docker's `stop-first`: the workload keeps the node it
        left (`Workload.leaving`) until that node's manager says its copy is gone (`WorkloadLeft`), or the node is
-       fenced or removed; `deploy.update_config.order: start-first` starts the new copy beside the old. Tried by hand: a writer on a volume for many moved, its lines in the shared file in two runs, never interleaved; the stack said what it waited for.
+       fenced or removed; `deploy.update_config.order: start-first` starts the new copy beside the old. Tried by hand:
+       a writer on a volume for many moved, its lines in the shared file in two runs, never interleaved; the stack said
+       what it waited for.
 
 ## G6: Fencing
 
@@ -179,11 +182,14 @@ Ranked inside the goal:
        a restarted worker starts fenced, but a host frozen as a whole (kernel, not the agent) is only covered by
        the reboot step or an external provider.
 4. [x] After a reboot: no managed workload starts until the managers authorize it (the hello's fencing state).
-5. [x] External fencing provider; Proxmox as the first (per node labels, pinned certificate, token from a file).
-       Tried by hand against a real Proxmox VE: a worker cut off was powered off by Proxmox and fenced, verified, well before the self-fencing path would have; started again, it was authorized and at rest.
-6. [x] Every setting from the UI (owner, 2026-11-13): the timings, fencing and the Proxmox provider are the
-       cluster's replicated settings (`SettingsSet`, `/v1/settings`, CLI `settings`), each over a manager's own
-       variable; the workers take new timers on the same stream. The UI's Integrations page ("Cluster" 23). Tried by hand: timers changed live on the workers, the Proxmox provider moved from the managers' files into the settings (files removed), and a worker fenced through it, verified.
+5. [x] External fencing provider; Proxmox as the first (per node labels, pinned certificate, token from a file). Tried
+       by hand against a real Proxmox VE: a worker cut off was powered off by Proxmox and fenced, verified, well before
+       the self-fencing path would have; started again, it was authorized and at rest.
+6. [x] Every setting from the UI (owner, 2026-11-13): the timings, fencing and the Proxmox provider are the cluster's
+       replicated settings (`SettingsSet`, `/v1/settings`, CLI `settings`), each over a manager's own variable; the
+       workers take new timers on the same stream. The UI's Integrations page ("Cluster" 23). Tried by hand: timers
+       changed live on the workers, the Proxmox provider moved from the managers' files into the settings (files
+       removed), and a worker fenced through it, verified.
 
 ## G7: Failure detection and stateless recovery
 
@@ -280,19 +286,19 @@ bridge per stack that talks only to itself (nftables), names through the hosts f
 4. [x] Worker: runs the agent; workloads on their stack's network with their address and the hosts of their stack.
 5. [x] Tried by hand (2026-11-12): services reaching each other across nodes by name, two stacks kept apart, a moved
        workload reached at the same address, published ports and the internet still working, the UI on the overlay.
-6. [x] After a move, the stack's containers left on the old node forget the moved address's MAC (`nsenter ... ip
-       neigh flush`) when its container is removed there, so they reach it at once; a node removes a stack's network
-       when no container of the stack is left on it. A container not on its overlay address (made before the worker
-       knew the overlay) is made again (2026-11-13: workers report each container's addresses; tried by moving one onto Docker's bridge: made again on its address).
+6. [x] After a move, the stack's containers left on the old node forget the moved address's MAC (`nsenter ... ip neigh
+       flush`) when its container is removed there, so they reach it at once; a node removes a stack's network when no
+       container of the stack is left on it. A container not on its overlay address (made before the worker knew the
+       overlay) is made again (2026-11-13: workers report each container's addresses; tried by moving one onto Docker's
+       bridge: made again on its address).
 7. [x] The network in the UI: each workload's address on the stack and node pages, each node's overlay state.
 8. [x] Owner's wish (2026-11-12), once the network part is done: a live, interactive view of the network that shows
        the communication between workloads and nodes. Agreed 2026-11-12: built from the flows (who talks to whom).
        - [x] Each worker reports its share of the traffic at every heartbeat (Freightdock-Network `traffic.rs`, from
              conntrack, each connection counted by one node); the managers keep the latest per node, pass it between
              them and answer `GET /v1/traffic` with its ends named.
-       - [x] The UI's live view (`/cluster/network`): outside, a column per node with
-             its workloads, a moving line per pair of ends sized by its traffic, focus on hover or click, and the
-             flows as a table.
+       - [x] The UI's live view (`/cluster/network`): outside, a column per node with its workloads, a moving line per
+             pair of ends sized by its traffic, focus on hover or click, and the flows as a table.
 
 ### G10: external networking
 
@@ -309,30 +315,30 @@ address across nodes later.
        connections (one not heard of yet still does). A workload off the overlay (all 254 stack networks taken)
        keeps Docker's publishing and holds its port on its node.
 3. [x] Floating external IPs: an address given to the cluster (`freightdock-manager floating add <address>`,
-       `/v1/floating`), held by one worker at a time (`FloatingHeld`, refused while the holder may still answer),
-       given by the leader to the healthy worker at rest holding fewest, moved only once its holder is fenced. The
-       worker puts it on `fd-ext` and announces it with a gratuitous ARP; a node being fenced is sent none, and a
-       worker that fences itself takes them off first. Every published port answers on it. In the UI:
-       a card on the Cluster page, each address with its holder, added and removed by an Administrator.
+       `/v1/floating`), held by one worker at a time (`FloatingHeld`, refused while the holder may still answer), given
+       by the leader to the healthy worker at rest holding fewest, moved only once its holder is fenced. The worker
+       puts it on `fd-ext` and announces it with a gratuitous ARP; a node being fenced is sent none, and a worker that
+       fences itself takes them off first. Every published port answers on it. In the UI: a card on the Cluster page,
+       each address with its holder, added and removed by an Administrator.
 4. [x] The client's address kept across nodes, on by default (owner, 2026-11-13: "ip adress passthrough needs to be
-       added by default"): a connection the mesh forwards to another node goes by an IP-in-IP tunnel inside the
-       overlay (`fdt-<n>`, marked after the DNAT, an `ip rule` per node) and its replies come back by it, so the
-       workload sees the client (Network's DESIGN.md, G10.4). Tried both ways by hand.
+       added by default"): a connection the mesh forwards to another node goes by an IP-in-IP tunnel inside the overlay
+       (`fdt-<n>`, marked after the DNAT, an `ip rule` per node) and its replies come back by it, so the workload sees
+       the client (Network's DESIGN.md, G10.4). Tried both ways by hand.
 5. [x] The pool (owner, 2026-11-13): a stack picks an address and port from the pool for a service, outside its
        Compose file, a port unique per address (two stacks share 443 on two addresses); a pool address answers only
        its exposures, a Compose `ports:` only the nodes' own addresses, the rest is internal, and the UI says which.
        - [x] Contracts `Exposure.address`; Network: the rules per address, Compose ports kept off the pool; Manager:
              `Stack.exposures`, `StackExposed`, `FloatingInUse`, `PUT /v1/stacks/{name}/exposures`,
              `stack expose`, `stack ps` says how each service is reached.
-       - [x] The UI: "Reached from outside" per stack (pool, every worker, internal
-             only), the exposures editor, what each pool address exposes ("Cluster" 17).
+       - [x] The UI: "Reached from outside" per stack (pool, every worker, internal only), the exposures editor, what
+             each pool address exposes ("Cluster" 17).
 6. [x] Only the pool and inside (owner, 2026-11-13: "it should only be accessable via the ip pool adresses and
-       internally"): a Compose `ports:` opens nothing anywhere (no mesh rule, no Docker publishing), the UI's
-       neither (since 2026-11-13 on its own pool address, G8.5); it is what the file asks for, offered by the UI as an exposure on a free pool address.
-       The cross-stack port check went with it. Pool ranges (`192.0.2.10-20`, a prefix), an unused address not
-       announced. A stack runs on the nodes chosen for it (`Stack.nodes`, `stack deploy --on`), moved there when the
-       choice changes; a deploy takes its exposures too, checked whole; `POST /v1/stack-check` answers what a deploy
-       would do. In the UI: the deployer page, search and filters ("Cluster" 19, 20).
+       internally"): a Compose `ports:` opens nothing anywhere (no mesh rule, no Docker publishing), the UI's neither
+       (since 2026-11-13 on its own pool address, G8.5); it is what the file asks for, offered by the UI as an exposure
+       on a free pool address. The cross-stack port check went with it. Pool ranges (`192.0.2.10-20`, a prefix), an
+       unused address not announced. A stack runs on the nodes chosen for it (`Stack.nodes`, `stack deploy --on`),
+       moved there when the choice changes; a deploy takes its exposures too, checked whole; `POST /v1/stack-check`
+       answers what a deploy would do. In the UI: the deployer page, search and filters ("Cluster" 19, 20).
 
 ### G11: shared storage
 
@@ -349,11 +355,16 @@ Built 2026-11-13 (plan 4.6, 5.2, 7.1, 8), the first slice; the README's "Shared 
        when nothing of the volume runs on the node any more; stops and removals go before runs, so a move hands over.
 4. [x] Recovery: a workload whose volumes are all on shared storage moves once its node is fenced, as a stateless one
        does. Fencing unmounts the node's NFS storage at N+X.
-5. [x] Tried by hand with a `path` storage: moves both ways handed over with no overlap, and a worker cut off was fenced, its writer stopped and run on another worker.
-6. [x] Tried by hand with a real NFS export (2026-11-13), as a `path` storage: a volume for many was written from two workers and each saw the other's files; a volume for one moved between them handing over the same file, never two writers.
-       The storage step tried by hand on a worker that mounts the export itself (`nfs` storage): cut off from the managers only, it fenced, its writer stopped and the export was unmounted before the managers presumed it fenced; back, it was authorized, mounted the export again and its writer went on. Fenced through Proxmox (`proxmox.type=qemu`): powered off and verified.
-7. [x] The UI: storage on the Cluster page (added and removed by an Administrator),
-       volumes and their holders on the stacks page, the volumes on storage in the deployer ("Cluster" 21).
+5. [x] Tried by hand with a `path` storage: moves both ways handed over with no overlap, and a worker cut off was
+       fenced, its writer stopped and run on another worker.
+6. [x] Tried by hand with a real NFS export (2026-11-13), as a `path` storage: a volume for many was written from two
+       workers and each saw the other's files; a volume for one moved between them handing over the same file, never
+       two writers. The storage step tried by hand on a worker that mounts the export itself (`nfs` storage): cut off
+       from the managers only, it fenced, its writer stopped and the export was unmounted before the managers presumed
+       it fenced; back, it was authorized, mounted the export again and its writer went on. Fenced through Proxmox
+       (`proxmox.type=qemu`): powered off and verified.
+7. [x] The UI: storage on the Cluster page (added and removed by an Administrator), volumes and their holders on the
+       stacks page, the volumes on storage in the deployer ("Cluster" 21).
 8. [x] Storage health (2026-11-13): each worker probes the storage it made ready every 15 s on a thread of its own
        (an NFS export mounted at its root, else a write would land on the node's own disk; its space; a small file
        written, synced, read back and removed), a probe stuck past 10 s said as such and never piled on, and reports it
@@ -374,14 +385,17 @@ Scoped 2026-11-14 against the plan's phase 11. Much of it came with the earlier 
 3. [x] Storage-aware placement and its health (G11.8).
 4. [x] Monitoring (2026-11-14): `GET /v1/metrics`, Prometheus' text format from any manager for the whole cluster
        (`metrics.rs`), with a read token over the TLS API.
-5. [x] Redfish fencing (2026-11-14, `redfish.rs`): a node labelled `fence.provider=redfish` is powered off through
-       its BMC (`ForceOff`, pinned certificate, one cluster account in the settings) and fenced once the BMC says its
-       power is off. Tried only against a fake BMC in the tests.
+5. [x] Redfish fencing (2026-11-14, `redfish.rs`): a node labelled `fence.provider=redfish` is powered off through its
+       BMC (`ForceOff`, pinned certificate, one cluster account in the settings) and fenced once the BMC says its power
+       is off. Tried only against a fake BMC in the tests.
 6. [x] Replicated storage and Ceph (2026-11-14). A `cephfs` storage (`ceph.rs` on both sides): the worker's kernel
-       mounts it (mount(2), the key in the call only), its keys kept apart and filled into a command as it is sent,
-       and a fenced node's mounts evicted by the leader through a `CephCommand` (the `ceph` CLI in the Ceph image on
-       a healthy worker), so Ceph blocklists them. Tried by hand: a writer cut off from the managers stopped, a stray writer holding the mount stopped at the forced unmount (CephFS aborts the session), the writer ran on another node once the managers presumed its node fenced, and the fenced node's clients were evicted (the first worker asked had to pull the image; the retry on another was quick). Ceph made by the managers (`CephSetup`, `Cephadm` steps on the workers, the disks
-       each node offers): tried by hand, all steps done the first time, the storage
+       mounts it (mount(2), the key in the call only), its keys kept apart and filled into a command as it is sent, and
+       a fenced node's mounts evicted by the leader through a `CephCommand` (the `ceph` CLI in the Ceph image on a
+       healthy worker), so Ceph blocklists them. Tried by hand: a writer cut off from the managers stopped, a stray
+       writer holding the mount stopped at the forced unmount (CephFS aborts the session), the writer ran on another
+       node once the managers presumed its node fenced, and the fenced node's clients were evicted (the first worker
+       asked had to pull the image; the retry on another was quick). Ceph made by the managers (`CephSetup`, `Cephadm`
+       steps on the workers, the disks each node offers): tried by hand, all steps done the first time, the storage
        made from the keys step and a writer running on it. The UI does it from its Integrations page: torn down and set
        up again from there by ticking the disks, the same steps done, the writer running on it again.
 7. [x] Shells (2026-11-14, `shell.rs` on both sides): an administrator's shell on a node (a login shell as root on a
@@ -389,7 +403,13 @@ Scoped 2026-11-14 against the plan's phase 11. Much of it came with the earlier 
        API (`/v1/nodes/{id}/shell`), on a gRPC stream of its own the worker dials back (WorkerSession.Shell) so its
        output never holds up the heartbeats, through ManagerPeer.Shell when the node is another manager's. The
        cluster's `shells` setting turns them off; `FREIGHTDOCK_WORKER_HOST_SHELL=off` turns the host's off on a node.
-       Tried from the UI: a root shell on a node, idle 20 s and on, and sh in a busybox container with its exit code back.
+       Tried from the UI: a root shell on a node, idle 20 s and on, and sh in a busybox container with its exit code
+       back.
+8. [x] Failure tests (2026-11-15, `qa/chaos.py`): a dead leader, a cut-off follower, a cut-off leader, the manager
+       holding the workers' streams cut off for two minutes, and a worker cut off from every manager, with a watcher
+       that fails the run if a one-replica workload ever runs on two nodes at once. Found on the way: a stranded
+       workload's reason named another workload of its stack (fixed); a moved workload is back only as fast as its
+       image is pulled on its new node (about 100 s for one not there).
 
 ## Open questions for the owner
 
@@ -397,7 +417,8 @@ Scoped 2026-11-14 against the plan's phase 11. Much of it came with the earlier 
 2. ~~Publish under the freightdock GitHub organisation~~ Answered 2026-11-13: yes, all of them, pushed once the
    roadmap is finished (the repositories are not made yet). CI is written now and runs from the first push.
 3. ~~Worker in Agent or its own repository~~ Answered 2026-11-11: its own (decision 10); done.
-4. For G3: managers of their own, or a manager beside each worker? Decision 12 makes a manager beside each worker the normal shape.
+4. For G3: managers of their own, or a manager beside each worker? Decision 12 makes a manager beside each worker the
+   normal shape.
 5. ~~G8.1: how Freightdock's data gets into the managers' state~~ Answered 2026-11-12: Freightdock keeps its SQLite
    and SQL; each write's change set is committed to the managers through Raft, and a UI starting anywhere rebuilds its
    database from them (decision 16).
@@ -406,5 +427,5 @@ Scoped 2026-11-14 against the plan's phase 11. Much of it came with the earlier 
 7. ~~The deployer's suggested pool address~~ Answered 2026-11-13: a Compose port is offered as an exposure on a free
    pool address, as built ("i think thats fine").
 8. ~~Storage for G11~~ Given 2026-11-13: an NFS export to try it on.
-9. ~~Replicated storage or Ceph (G12.6)~~ Answered 2026-11-14: yes, and Ceph
-   set up from the UI too (select the workers and disks).
+9. ~~Replicated storage or Ceph (G12.6)~~ Answered 2026-11-14: yes, and Ceph set up from the UI too (select the workers
+   and disks).
