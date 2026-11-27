@@ -23,6 +23,7 @@ Status marks: **[x]** done, **[~]** in progress, **[ ]** not started.
 | 10 | G10 External networking | Exposing services without per-deploy setup | G9 | **done** (2026-11-13) |
 | 11 | G11 Shared storage | Moving stateful workloads safely; needs fencing and storage leases | G6, G7 | first slice done (2026-11-13) |
 | 12 | G12 Advanced | Ceph, replicated storage, gateway redundancy, anti-affinity, more fencing providers | G9 to G11 | scoped; metrics done (2026-11-14) |
+| 13 | G13 Live migration | Moving a running workload, or every one off a node for maintenance, on request and without downtime | G5, G9, G11 | **done** |
 
 G1 to G7 plus basic monitoring is the plan's **first working release** (plan section 14). G6 is ranked before G7
 although the plan has recovery first: recovering a workload whose old copy may still be running is the one mistake the
@@ -428,6 +429,39 @@ Scoped 2026-11-14 against the plan's phase 11. Much of it came with the earlier 
        the next; the UI's Upgrades page and `freightdock-manager release` / `upgrade`. Workers fetch the binary from
        their manager over their session. The worker and manager say `--version`, refuse arguments they do not take,
        and a worker older than the managers is marked outdated.
+
+### G13: live migration
+
+Asked by the owner 2026-11-25 ("check ... if live migration is supported, if it's not add it"). Until then the cluster
+moved workloads only by itself (G5 re-placement, G7 recovery), never on request, and every move left a gap. The owner
+chose on-demand moves and drains over checkpointing a container's memory (CRIU), which needs Docker's experimental
+mode and CRIU on every worker and does not work in unprivileged containers.
+
+1. [x] `WorkloadsMoved` (state): workloads moved on request; live (`Workload.handover`: the old node keeps its copy
+       and the overlay's route until the new node runs it, `WorkloadArrived`) unless it writes a volume for one (then
+       stop-first, `leaving`). Refused for a node being fenced or drained, a workload whose node is being fenced, and,
+       unless forced, a pinned one or one with its data on its node. A handover ends when its old node starts fencing
+       or goes, or its stack is stopped; moved back to its old node, it never stopped serving.
+2. [x] The reconcile keeps the old copy while it hands over and says `WorkloadArrived` once the new node reports it
+       running on the current spec; the overlay (`network::state_for`) routes its address, and the pool's exposures
+       send it, to the serving node, and both nodes keep the stack's network meanwhile.
+3. [x] Drain (`NodeDrain`, `Node.draining`): no new placements there (not eligible), and the leader's `drain_round`
+       moves what may move off it every 5 s (`stacks::drain_plan`), saying why what stays, stays.
+4. [x] API (`POST /v1/workloads/{id}/move`, `GET|POST|DELETE /v1/nodes/{id}/drain`), CLI (`move`, `drain`), and
+       `moving_from` per workload and `draining` per node in the API's answers.
+5. [x] The UI (Freightdock-UI "Cluster" 44): Move per workload on the stacks page, Drain and End drain per node on
+       the Cluster page, each on record.
+6. [x] Tried 2026-11-25 on a throwaway two-node cluster (dind, WireGuard overlay), a request every 50 ms through a
+       pool address and from a client in the stack: the old automatic move (stop-first, a label change) was down 6.1 s
+       from outside (8.1 s in another run); live moves both ways and a drain, 0 failed requests from outside. A caller
+       in the stack on the node the workload leaves, or arrives on, loses up to one request (0.2 to 2.3 s, the
+       overlay's neighbour handover). A writer on a volume for one: 4.2 to 5.2 s without a write, never two writers.
+       Found and fixed on the way: the old copy's removal was paced with the new copy's runs (it lingered, up to
+       minutes after many moves); a drain held back a workload that could move when its stack had one that could not;
+       `drain <node> status` did not take a name; the answer to a move back onto the node still serving it said
+       stop-first (`outcome`: live, stop_first, back). Found later: a network left on a node by a stack gone held the
+       subnet the managers gave a new stack, so its workloads failed to start on that node (fixed in Worker: such a
+       network is removed when it is in the way).
 
 ## Open questions for the owner
 

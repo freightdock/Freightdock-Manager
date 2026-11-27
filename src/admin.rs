@@ -29,7 +29,7 @@ impl IntoResponse for ApiError {
 impl From<ProposeError> for ApiError {
     fn from(e: ProposeError) -> Self {
         match e {
-            ProposeError::Rejected(r @ (Rejected::NodeUnknown | Rejected::CommandUnknown | Rejected::StackUnknown | Rejected::FloatingUnknown | Rejected::StorageUnknown | Rejected::RegistryUnknown | Rejected::ChannelUnknown | Rejected::CephSetupUnknown | Rejected::UpgradeUnknown)) => ApiError(StatusCode::NOT_FOUND, r.to_string()),
+            ProposeError::Rejected(r @ (Rejected::NodeUnknown | Rejected::CommandUnknown | Rejected::StackUnknown | Rejected::FloatingUnknown | Rejected::StorageUnknown | Rejected::RegistryUnknown | Rejected::ChannelUnknown | Rejected::CephSetupUnknown | Rejected::UpgradeUnknown | Rejected::WorkloadUnknown)) => ApiError(StatusCode::NOT_FOUND, r.to_string()),
             ProposeError::Rejected(r @ (Rejected::BadAddress | Rejected::BadExposure | Rejected::BadStorage | Rejected::VolumeShared | Rejected::BadSettings | Rejected::BadRegistry | Rejected::BadChannel | Rejected::BadCephSetup | Rejected::BadRelease)) => ApiError(StatusCode::BAD_REQUEST, r.to_string()),
             ProposeError::Rejected(r) => ApiError(StatusCode::CONFLICT, r.to_string()),
             e @ (ProposeError::Unavailable(_) | ProposeError::NotLeader(_)) => ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
@@ -127,6 +127,8 @@ pub fn router(m: Arc<Manager>) -> Router {
         .route("/v1/nodes/{id}/commands", post(create_command))
         .route("/v1/nodes/{id}/labels", axum::routing::put(set_labels))
         .route("/v1/nodes/{id}/authorize", post(authorize))
+        .route("/v1/nodes/{id}/drain", get(drain_status).post(drain).delete(undrain))
+        .route("/v1/workloads/{id}/move", post(move_workload))
         .route("/v1/nodes/{id}/docker", get(docker_read).post(docker_change))
         .route("/v1/nodes/{id}/shell", get(shell))
         .route("/v1/join-tokens", post(join_token))
@@ -202,6 +204,7 @@ fn node_json(m: &Manager, n: &crate::state::Node) -> Value {
         "labels": n.labels,
         "all_labels": n.all_labels(),
         "fencing": n.fencing,
+        "draining": n.draining,
         "liveness": m.sessions.liveness(&n.id),
         // Its overlay as it last said (G9); the key alone is in its report.
         "network": m.sessions.overlay(&n.id).map(|r| json!({ "public_key": r.public_key, "listen_port": r.listen_port, "applied_version": r.applied_version, "error": r.error })),
@@ -394,6 +397,101 @@ async fn authorize(State(m): State<Arc<Manager>>, h: HeaderMap, Path(id): Path<S
     authed(&m, &h)?;
     m.authorize(&id, "an administrator").await?;
     m.store.read(|s| s.nodes.get(&id).map(|n| node_json(&m, n))).map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such node".into()))
+}
+
+/// How a drain of node `id` goes: what is still on it, what moves off it and waits for its new copy, and what stays
+/// and why. Done once only what stays is left.
+fn drain_json(m: &Manager, s: &crate::state::ClusterState, id: &str) -> Option<Value> {
+    let n = s.nodes.get(id)?;
+    let plan = crate::stacks::drain_plan(s, id, &m.eligible(s), &m.sick(s));
+    let on: Vec<&str> = s.workloads_on(id).map(|w| w.id.as_str()).collect();
+    let leaving: Vec<&str> = s.handing_over(id).chain(s.workloads.values().filter(|w| w.leaving.as_deref() == Some(id) && s.waits_for_old(w))).map(|w| w.id.as_str()).collect();
+    let to_move: Vec<&str> = on.iter().copied().filter(|w| !plan.left.contains_key(*w)).collect();
+    Some(json!({
+        "node": id,
+        "draining": n.draining,
+        "on_node": on,
+        "leaving": leaving,
+        "staying": plan.left,
+        "done": n.draining && leaving.is_empty() && to_move.is_empty(),
+    }))
+}
+
+async fn drain_status(State(m): State<Arc<Manager>>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    authed(&m, &h)?;
+    m.store.read(|s| node_by(s, &id).and_then(|id| drain_json(&m, s, &id))).map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such node".into()))
+}
+
+/// Drains a node (live migration): it takes no new workloads, and the leader moves what may move off it, each live
+/// unless it writes a volume for one. What is pinned or keeps its data there stays, and the answer says why.
+async fn drain(State(m): State<Arc<Manager>>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    authed(&m, &h)?;
+    let id = m.store.read(|s| node_by(s, &id)).ok_or(ApiError(StatusCode::NOT_FOUND, "no such node".into()))?;
+    m.store.propose(Entry::NodeDrain { node_id: id.clone(), draining: true, at: now_ms() }).await?;
+    tracing::info!(node = %id, "draining");
+    m.events.push("drain", Some(&id), "draining: it takes no new workloads, and what may move moves off it");
+    m.drain_round().await;
+    m.store.read(|s| drain_json(&m, s, &id)).map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such node".into()))
+}
+
+/// Ends a drain: the node takes workloads again. What moved off it stays where it went.
+async fn undrain(State(m): State<Arc<Manager>>, h: HeaderMap, Path(id): Path<String>) -> R<Json<Value>> {
+    authed(&m, &h)?;
+    let id = m.store.read(|s| node_by(s, &id)).ok_or(ApiError(StatusCode::NOT_FOUND, "no such node".into()))?;
+    m.store.propose(Entry::NodeDrain { node_id: id.clone(), draining: false, at: now_ms() }).await?;
+    tracing::info!(node = %id, "drain ended");
+    m.events.push("drain", Some(&id), "drain ended: it takes workloads again");
+    m.store.read(|s| drain_json(&m, s, &id)).map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such node".into()))
+}
+
+#[derive(Deserialize, Default)]
+struct MoveBody {
+    /// The node to move it to (id, name label or hostname); none: where placement puts it.
+    #[serde(default)]
+    node: Option<String>,
+    /// Move one that is pinned or keeps its data on its node too, leaving the data behind.
+    #[serde(default)]
+    force: bool,
+}
+
+/// Moves a workload to another node on request (live migration). One that runs and writes no volume for one moves
+/// live: its old copy serves until the new one runs. A writer on a volume for one stops first, then runs on its new
+/// node. The target must be one placement would choose too, so it is not moved away again at once.
+async fn move_workload(State(m): State<Arc<Manager>>, h: HeaderMap, Path(id): Path<String>, body: Option<Json<MoveBody>>) -> R<Json<Value>> {
+    authed(&m, &h)?;
+    let b = body.map(|b| b.0).unwrap_or_default();
+    let to = m.store.read(|s| -> R<String> {
+        if !s.workloads.contains_key(&id) {
+            return Err(ApiError(StatusCode::NOT_FOUND, Rejected::WorkloadUnknown.to_string()));
+        }
+        let to = match &b.node {
+            Some(n) => Some(node_by(s, n).ok_or(ApiError(StatusCode::NOT_FOUND, "no such node".into()))?),
+            None => None,
+        };
+        crate::stacks::move_target(s, &id, to.as_deref(), &m.eligible(s), &m.sick(s)).map_err(|e| ApiError(StatusCode::CONFLICT, e))
+    })?;
+    m.store.propose(Entry::WorkloadsMoved { moves: [(id.clone(), to.clone())].into(), force: b.force, at: now_ms() }).await?;
+    let (how, from) = m.store.read(|s| s.workloads.get(&id).map(|w| (move_outcome(w), w.handover.clone().or_else(|| w.leaving.clone()))).unwrap_or(("back", None)));
+    let host = m.store.read(|s| s.nodes.get(&to).map(|n| n.display_name())).unwrap_or_else(|| to.clone());
+    tracing::info!(workload = %id, node = %to, how, "moving on request");
+    m.events.push("workload_moving", Some(&to), match how {
+        "live" => format!("{id} moving to {host}, live"),
+        "stop_first" => format!("{id} moving to {host}, its old copy stopped first"),
+        _ => format!("{id} back on {host}, which never stopped serving it"),
+    });
+    Ok(Json(json!({ "workload": id, "node": to, "hostname": host, "live": how != "stop_first", "outcome": how, "from": from })))
+}
+
+/// How a move on request goes, as the state took it: `live` (the old copy serves until the new runs), `stop_first`
+/// (a writer on a volume for one), or `back` (onto the node that was still serving it: nothing stopped).
+fn move_outcome(w: &crate::state::Workload) -> &'static str {
+    if w.handover.is_some() {
+        "live"
+    } else if w.leaving.is_some() {
+        "stop_first"
+    } else {
+        "back"
+    }
 }
 
 #[derive(Deserialize)]
@@ -1408,6 +1506,8 @@ fn stack_json(m: &Manager, s: &crate::state::ClusterState, st: &crate::state::St
                 "container_name": w.container_name(),
                 // Moved and not run yet: the node whose copy may still run (G5.5).
                 "waits_for": s.waits_for_old(w).then_some(w.leaving.as_ref()).flatten(),
+                // Moving live: the node whose copy serves it until its new node runs it.
+                "moving_from": w.handover,
                 "service": w.service,
                 "slot": w.slot,
                 "node_id": w.node_id,
@@ -1717,6 +1817,16 @@ fn node_by(s: &crate::state::ClusterState, n: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_move_says_whether_it_is_live_stop_first_or_back_where_it_never_stopped() {
+        let mut w = crate::state::Workload { id: "a.web.1".into(), stack: "a".into(), service: "web".into(), slot: 1, node_id: Some("b".into()), spec: crate::state::tests::spec("nginx", 1), generation: 1, host: None, leaving: None, handover: Some("a".into()), attempts: None };
+        assert_eq!(move_outcome(&w), "live");
+        (w.handover, w.leaving) = (None, Some("a".into()));
+        assert_eq!(move_outcome(&w), "stop_first");
+        w.leaving = None;
+        assert_eq!(move_outcome(&w), "back");
+    }
+
+    #[test]
     fn a_setup_is_started_by_the_ui_s_user_or_an_administrator() {
         assert_eq!(super::started_by(" admin "), "admin");
         assert_eq!(super::started_by(""), "an administrator");
@@ -1728,7 +1838,7 @@ mod tests {
     fn a_storage_s_health_is_each_node_s_that_made_it_ready_by_name() {
         use freightdock_proto::v1::{StorageHealth, StorageReport};
         let mut s = crate::state::ClusterState::default();
-        let mut n = crate::state::Node { id: "a".into(), hostname: "docker".into(), cert_sha256: String::new(), prev_cert_sha256: None, enrolled_at: 0, report: None, reported_at: None, labels: Default::default(), fencing: Default::default(), recovered: false, overlay: None };
+        let mut n = crate::state::Node { id: "a".into(), hostname: "docker".into(), cert_sha256: String::new(), prev_cert_sha256: None, enrolled_at: 0, report: None, reported_at: None, labels: Default::default(), fencing: Default::default(), recovered: false, overlay: None, draining: false };
         n.labels.insert("name".into(), "edge1".into());
         s.nodes.insert("a".into(), n);
         let r = |name: &str, ok: bool| StorageReport { storages: vec![StorageHealth { name: name.into(), ok, error: if ok { String::new() } else { "nas is not mounted".into() }, free_bytes: 5, total_bytes: 9, ..Default::default() }] };
@@ -1743,7 +1853,7 @@ mod tests {
         let node = |id: &str, host: &str, set: &[(&str, &str)], reported: &[(&str, &str)]| crate::state::Node {
             id: id.into(), hostname: host.into(), cert_sha256: String::new(), prev_cert_sha256: None, enrolled_at: 0,
             report: Some(crate::state::NodeReport { labels: reported.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), ..Default::default() }),
-            reported_at: None, labels: set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), fencing: Default::default(), recovered: false, overlay: None,
+            reported_at: None, labels: set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), fencing: Default::default(), recovered: false, overlay: None, draining: false,
         };
         let mut s = crate::state::ClusterState::default();
         for n in [node("a", "docker", &[("name", "edge1")], &[]), node("b", "docker", &[], &[("name", "box1")]), node("c", "box02", &[], &[])] {
@@ -1788,7 +1898,7 @@ mod tests {
     #[test]
     fn a_workload_s_last_command_is_the_latest_on_the_node_it_is_on_now() {
         let mut s = crate::state::tests::cluster();
-        s.workloads.insert("a.web.1".into(), crate::state::Workload { id: "a.web.1".into(), stack: "a".into(), service: "web".into(), slot: 1, node_id: Some("new".into()), spec: crate::state::tests::spec("nginx", 1), generation: 1, host: None, leaving: None, attempts: None });
+        s.workloads.insert("a.web.1".into(), crate::state::Workload { id: "a.web.1".into(), stack: "a".into(), service: "web".into(), slot: 1, node_id: Some("new".into()), spec: crate::state::tests::spec("nginx", 1), generation: 1, host: None, leaving: None, handover: None, attempts: None });
         let on = |id: &str, node: &str, at| CommandRecord { op: crate::state::Op::RemoveContainer { workload_id: "a.web.1".into() }, created_at: at, ..crate::state::tests::command(id, node) };
         s.commands.insert("run".into(), on("run", "new", 5));
         s.commands.insert("cleanup".into(), on("cleanup", "old", 9));

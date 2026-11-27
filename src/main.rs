@@ -13,6 +13,11 @@ freightdock-manager command <node> <json>   send a command, e.g. '{\"op\":\"ping
 freightdock-manager remove <node>           forget a node; its certificate opens nothing more
 freightdock-manager authorize <node>        let a node that came back fenced run workloads again
 freightdock-manager label <node> [k=v ...]  set the node's labels (all of them; none clears them)
+freightdock-manager move <workload> [node] [--force]   move a workload to another node, live unless it writes a
+                                            volume for one (no node: where placement puts it); --force moves one pinned
+                                            or keeping its data on its node too, leaving the data behind
+freightdock-manager drain <node> [off|status]   the node takes no new workloads and what may move moves off it,
+                                            live; off ends the drain; status says how it goes
 freightdock-manager stack deploy <name> <compose file> [options]   make or change a stack (- reads the file
                                             from stdin). Its Compose ports open nothing: expose them on the pool with stack expose.
                                             Each option left out stays as it was:
@@ -307,6 +312,31 @@ async fn main() -> Result<()> {
             }
             let n = call(&config, reqwest::Method::PUT, &format!("/v1/nodes/{node}/labels"), Some(serde_json::json!({ "labels": labels }))).await?;
             println!("{}", n["all_labels"]);
+            Ok(())
+        }
+        Some("move") => {
+            let Some(workload) = args.get(1) else { bail!("{USAGE}") };
+            let force = args[2..].iter().any(|a| a == "--force");
+            let node = args[2..].iter().find(|a| *a != "--force");
+            let v = call(&config, reqwest::Method::POST, &format!("/v1/workloads/{workload}/move"), Some(serde_json::json!({ "node": node, "force": force }))).await?;
+            let host = v["hostname"].as_str().unwrap_or("");
+            match v["outcome"].as_str() {
+                Some("stop_first") => println!("{workload} moving to {host}: its old copy stops first (it writes a volume for one)"),
+                Some("back") => println!("{workload} back on {host}, which never stopped serving it"),
+                _ => println!("{workload} moving live to {host}: its old copy serves until the new one runs"),
+            }
+            Ok(())
+        }
+        Some("drain") => {
+            let Some(node) = args.get(1) else { bail!("{USAGE}") };
+            let path = format!("/v1/nodes/{node}/drain");
+            let v = match args.get(2).map(String::as_str) {
+                None => call(&config, reqwest::Method::POST, &path, None).await?,
+                Some("off") => call(&config, reqwest::Method::DELETE, &path, None).await?,
+                Some("status") => call(&config, reqwest::Method::GET, &path, None).await?,
+                Some(_) => bail!("{USAGE}"),
+            };
+            print_drain(&v);
             Ok(())
         }
         Some("stack") => stack(&config, &args[1..]).await,
@@ -795,9 +825,10 @@ fn print_workloads(s: &Value) {
     for w in s["workloads"].as_array().into_iter().flatten() {
         let last = &w["last_command"];
         let last = if last.is_null() { String::new() } else { format!("{} {} {}", last["op"]["op"].as_str().unwrap_or(""), last["status"].as_str().unwrap_or(""), last["message"].as_str().unwrap_or("")) };
-        let last = match w["waits_for"].as_str() {
-            Some(n) => format!("waits for its old copy on {} to stop", &n[..n.len().min(8)]),
-            None => last,
+        let last = match (w["waits_for"].as_str(), w["moving_from"].as_str()) {
+            (Some(n), _) => format!("waits for its old copy on {} to stop", &n[..n.len().min(8)]),
+            (None, Some(n)) => format!("moving live: its copy on {} serves until this one runs", &n[..n.len().min(8)]),
+            (None, None) => last,
         };
         println!(
             "{:<32} {:<16} {:<10} {:<10} {}",
@@ -828,8 +859,31 @@ fn print_nodes(v: &Value) {
                 (None, true) => "-",
             },
             n["report"]["docker_version"].as_str().unwrap_or("-"),
-            n["fencing"]["state"].as_str().unwrap_or("-")
+            format!("{}{}", n["fencing"]["state"].as_str().unwrap_or("-"), if n["draining"] == true { ", draining" } else { "" })
         );
+    }
+}
+
+fn print_drain(v: &Value) {
+    let list = |k: &str| v[k].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect::<Vec<_>>();
+    let staying = v["staying"].as_object().cloned().unwrap_or_default();
+    if v["draining"] != true {
+        return println!("not draining: it takes workloads");
+    }
+    if v["done"] == true {
+        println!("drained{}", if staying.is_empty() { ": nothing left on it" } else { ", but for what stays" });
+    } else {
+        println!("draining");
+    }
+    let moving: Vec<String> = list("on_node").into_iter().filter(|w| !staying.contains_key(w)).collect();
+    if !moving.is_empty() {
+        println!("to move:  {}", moving.join(", "));
+    }
+    if !list("leaving").is_empty() {
+        println!("leaving:  {} (their old copy runs here until the new one runs)", list("leaving").join(", "));
+    }
+    for (w, why) in &staying {
+        println!("stays:    {w}: {}", why.as_str().unwrap_or(""));
     }
 }
 

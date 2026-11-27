@@ -352,6 +352,10 @@ pub fn reconcile(s: &ClusterState, node: &str, actual: &[WorkloadState], busy: &
             out.push((w.id.clone(), op));
         }
     }
+    // Moving live off this node: its copy here keeps serving until the new node runs it.
+    for w in s.handing_over(node).filter(|w| s.should_run(w)) {
+        wanted.insert(w.id.as_str());
+    }
     for a in actual {
         if !wanted.contains(a.workload_id.as_str()) && is_stack_workload(&a.workload_id) && !busy.contains(&a.workload_id) {
             out.push((a.workload_id.clone(), Op::RemoveContainer { workload_id: a.workload_id.clone() }));
@@ -369,6 +373,63 @@ pub fn left(s: &ClusterState, node: &str, actual: &[WorkloadState]) -> Vec<Strin
         .filter(|w| w.leaving.as_deref() == Some(node) && !actual.iter().any(|a| a.workload_id == w.id && up(a)))
         .map(|w| w.id.clone())
         .collect()
+}
+
+/// The workloads moving live onto `node` that it runs now, made for their current spec: their old copy may go
+/// (`WorkloadArrived`).
+pub fn arrived(s: &ClusterState, node: &str, actual: &[WorkloadState]) -> Vec<String> {
+    s.workloads_on(node)
+        .filter(|w| w.handover.is_some() && actual.iter().any(|a| a.workload_id == w.id && a.state == "running" && a.generation == w.generation))
+        .map(|w| w.id.clone())
+        .collect()
+}
+
+/// Where a move on request takes workload `id`: to `to`, if given, only when placement would put it there (it meets
+/// its constraints and has room, so it is not moved away again at once); else where placement puts it. Never the node
+/// it is on.
+pub fn move_target(s: &ClusterState, id: &str, to: Option<&str>, eligible: &[String], sick: &Sick) -> Result<String, String> {
+    let w = s.workloads.get(id).ok_or_else(|| format!("no such workload {id}"))?;
+    let st = s.stacks.get(&w.stack).ok_or_else(|| format!("no such stack {}", w.stack))?;
+    let here = w.node_id.as_deref();
+    if let Some(t) = to {
+        if Some(t) == here {
+            return Err(format!("{id} is on that node already"));
+        }
+        if !eligible.iter().any(|n| n == t) {
+            return Err(format!("{} takes no workloads now (not healthy, being fenced or drained)", s.nodes.get(t).map_or_else(|| t.to_string(), |n| n.display_name())));
+        }
+    }
+    let candidates: Vec<String> = eligible.iter().filter(|n| Some(n.as_str()) != here && to.is_none_or(|t| t == *n)).cloned().collect();
+    // As if it had no node, so placement finds it one; the rest of its stack stays where it is.
+    let mut c = s.clone();
+    c.workloads.get_mut(id).expect("found").node_id = None;
+    let p = place_minding(&c, &w.stack, &st.services, &candidates, &st.nodes, st.volumes.values().map(|v| v.storage.as_str()), sick)?;
+    p.get(id).cloned().ok_or_else(|| format!("no node can take {id}"))
+}
+
+/// Where a drain of `node` moves its workloads now (each placed as a deploy would, on `eligible`), and why each one
+/// that stays, stays: pinned or with its data on the node (move it by hand, forced), or nowhere to go yet (tried
+/// again each round).
+pub fn drain_plan(s: &ClusterState, node: &str, eligible: &[String], sick: &Sick) -> crate::recovery::Plan {
+    // Recovery moves a stack whole or not at all; a drain moves each workload that can go, so one with nowhere to go
+    // is kept where it is and the rest of its stack planned again without it.
+    let mut keep: BTreeMap<String, String> = BTreeMap::new();
+    let mut p = loop {
+        let p = crate::recovery::plan_keeping(s, Some(node), eligible, sick, &keep);
+        let stuck: Vec<(String, String)> = p.left.iter().filter(|(id, why)| !keep.contains_key(*id) && why.starts_with("no node can take it")).map(|(id, why)| (id.clone(), why.clone())).collect();
+        if stuck.is_empty() {
+            break p;
+        }
+        keep.extend(stuck);
+    };
+    for (id, why) in p.left.iter_mut() {
+        match s.workloads.get(id).map(|w| s.recovery_kind(w)) {
+            Some(crate::state::RecoveryKind::Pinned) => *why = "pinned (x-freightdock ha: false): it stays; move it by hand, forced, to take it off".into(),
+            Some(crate::state::RecoveryKind::LocalData) => *why = "its volumes are on its node: it stays; move it by hand, forced, to leave them behind".into(),
+            _ => {}
+        }
+    }
+    p
 }
 
 /// The volumes for one writer `node` holds and may let go: no workload placed there to run uses one, and nothing of
@@ -405,6 +466,12 @@ pub fn may_run(a: Option<crate::state::Attempts>, generation: u64, r: &crate::st
 /// Whether the attempts kept for a workload as wanted may be cleared: its restart window passed since the last.
 pub fn settles(a: Option<crate::state::Attempts>, r: &crate::state::Restart, now: crate::state::Ms) -> bool {
     a.is_some_and(|a| now - a.at >= r.window_ms as i64)
+}
+
+/// What an action is paced by: the workload's own runs and stops, but a removal by the node it is on, so the old
+/// copy of a moved workload goes at once however often the new one was run.
+fn pace_key(node: &str, id: &str, op: &Op) -> String {
+    if matches!(op, Op::RemoveContainer { .. }) { format!("remove:{node}:{id}") } else { id.to_string() }
 }
 
 /// What this manager did lately per workload, in memory only: when, how many times in a row, for which generation.
@@ -444,6 +511,7 @@ impl Manager {
         let mut todo = vec![];
         let mut release = vec![];
         let mut gone = vec![];
+        let mut came = vec![];
         let mut settle = vec![];
         let now = now_ms();
         self.store.read(|s| {
@@ -455,6 +523,7 @@ impl Manager {
                 }
                 release.extend(releasable(s, node, actual).into_iter().map(|v| (node.clone(), v)));
                 gone.extend(left(s, node, actual).into_iter().map(|w| (node.clone(), w)));
+                came.extend(arrived(s, node, actual).into_iter().map(|w| (node.clone(), w)));
                 let ops = reconcile(s, node, actual, &busy);
                 for w in s.workloads_on(node) {
                     if !busy.contains(&w.id) && !ops.iter().any(|(id, _)| *id == w.id) {
@@ -481,6 +550,15 @@ impl Manager {
                 Err(e) => tracing::debug!(node = %node, workload = %id, "moved: not said: {e}"),
             }
         }
+        for (node, id) in came {
+            match self.store.propose(Entry::WorkloadArrived { workload_id: id.clone(), node_id: node.clone(), at: now_ms() }).await {
+                Ok(_) => {
+                    tracing::info!(node = %node, workload = %id, "moved live: it runs on its new node, its old copy goes");
+                    self.events.push("workload_moved", Some(&node), format!("{id} runs here now; its old copy goes"));
+                }
+                Err(e) => tracing::debug!(node = %node, workload = %id, "moved live: not said: {e}"),
+            }
+        }
         for (node, volume) in release {
             match self.store.propose(Entry::LeaseReleased { volume: volume.clone(), node_id: node.clone(), at: now_ms() }).await {
                 Ok(_) => tracing::info!(node = %node, volume = %volume, "storage: lease let go"),
@@ -493,7 +571,8 @@ impl Manager {
         'next: for (node, id, op, leases, generation, restart, attempts) in todo {
             // Its attempts count only against running it again; a stop or a removal is never held back by them.
             let paced = if matches!(op, Op::RunContainer { .. }) { restart } else { crate::state::Restart { max_attempts: 0, ..restart } };
-            if !self.paced.ready(&id, generation, &paced) {
+            let key = pace_key(&node, &id, &op);
+            if !self.paced.ready(&key, generation, &paced) {
                 continue;
             }
             // A limit on its attempts counts on in the state, whichever manager ran it before.
@@ -515,7 +594,7 @@ impl Manager {
                 }
             }
             self.paced.settled(&waiting, 0);
-            self.paced.acted(&id, generation);
+            self.paced.acted(&key, generation);
             if counted && let Err(e) = self.store.propose(Entry::WorkloadAttempted { workload_id: id.clone(), generation, at: now_ms() }).await {
                 tracing::debug!(workload = %id, "reconcile: attempt not counted, not run: {e}");
                 continue;
@@ -567,7 +646,7 @@ pub(crate) mod tests {
     pub(crate) fn state_with(nodes: &[&str]) -> ClusterState {
         let mut s = cluster();
         for n in nodes {
-            s.nodes.insert(n.to_string(), crate::state::Node { id: n.to_string(), hostname: n.to_string(), cert_sha256: String::new(), prev_cert_sha256: None, enrolled_at: 0, report: None, reported_at: None, labels: Default::default(), fencing: Default::default(), recovered: false, overlay: None });
+            s.nodes.insert(n.to_string(), crate::state::Node { id: n.to_string(), hostname: n.to_string(), cert_sha256: String::new(), prev_cert_sha256: None, enrolled_at: 0, report: None, reported_at: None, labels: Default::default(), fencing: Default::default(), recovered: false, overlay: None, draining: false });
         }
         s
     }
@@ -871,6 +950,89 @@ pub(crate) mod tests {
         assert!(may_run(at(3, 0), 4, &r, 0), "a new spec is tried at once");
         assert!(may_run(at(9, 0), 3, &Restart { max_attempts: 0, ..r }, 1 << 40), "no limit");
         assert!(settles(at(3, 0), &r, 10_000) && !settles(at(3, 0), &r, 9_999) && !settles(None, &r, 1 << 40));
+    }
+
+    #[test]
+    fn a_live_move_runs_the_new_copy_at_once_and_removes_the_old_once_the_new_runs() {
+        let mut s = state_with(&["a", "b"]);
+        deploy(&mut s, "web", &svc(&[("x", spec("nginx", 1))]), BTreeMap::from([("web.x.1".to_string(), "a".to_string())]));
+        let g = s.workloads["web.x.1"].generation;
+        let i = s.applied + 1;
+        s.apply_at(i, &Entry::WorkloadsMoved { moves: [("web.x.1".to_string(), "b".to_string())].into(), force: false, at: 2 }).unwrap();
+        assert!(matches!(reconcile(&s, "b", &[], &BTreeSet::new())[..], [(_, Op::RunContainer { .. })]), "no wait for a");
+        assert!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new()).is_empty(), "a keeps serving it meanwhile");
+
+        assert!(arrived(&s, "b", &[]).is_empty());
+        assert!(arrived(&s, "b", &[WorkloadState { state: "created".into(), ..running("web.x.1", g) }]).is_empty(), "made is not running");
+        assert!(arrived(&s, "b", &[running("web.x.1", g - 1)]).is_empty(), "a copy of an older spec is not it");
+        assert!(arrived(&s, "a", &[running("web.x.1", g)]).is_empty(), "a is the node it leaves");
+        assert_eq!(arrived(&s, "b", &[running("web.x.1", g)]), vec!["web.x.1".to_string()]);
+
+        let i = s.applied + 1;
+        s.apply_at(i, &Entry::WorkloadArrived { workload_id: "web.x.1".into(), node_id: "b".into(), at: 3 }).unwrap();
+        assert!(matches!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new())[..], [(_, Op::RemoveContainer { .. })]), "the old copy goes once the new runs");
+        assert!(arrived(&s, "b", &[running("web.x.1", g)]).is_empty(), "said once");
+    }
+
+    #[test]
+    fn a_move_goes_where_placement_would_put_it_and_never_where_it_would_be_moved_away_from() {
+        let mut s = state_with(&["a", "b", "c"]);
+        s.nodes.get_mut("c").unwrap().labels.insert("disk".into(), "ssd".into());
+        let mut web = spec("nginx", 1);
+        web.placement.constraints = vec![crate::state::Constraint { field: "node.labels.disk".into(), equal: false, value: "hdd".into() }];
+        deploy(&mut s, "web", &svc(&[("x", web), ("y", spec("redis", 1))]), BTreeMap::from([("web.x.1".to_string(), "a".to_string()), ("web.y.1".to_string(), "b".to_string())]));
+        let all = eligible(&["a", "b", "c"]);
+        assert_eq!(move_target(&s, "web.x.1", None, &all, &Sick::default()), Ok("c".to_string()), "not a, which it leaves; c holds the fewest");
+        assert_eq!(move_target(&s, "web.x.1", Some("b"), &all, &Sick::default()), Ok("b".to_string()));
+        assert!(move_target(&s, "web.x.1", Some("a"), &all, &Sick::default()).unwrap_err().contains("already"), "it is there");
+        assert!(move_target(&s, "web.x.1", Some("b"), &eligible(&["a", "c"]), &Sick::default()).unwrap_err().contains("takes no workloads now"), "b may take nothing now");
+        s.nodes.get_mut("b").unwrap().labels.insert("disk".into(), "hdd".into());
+        assert!(move_target(&s, "web.x.1", Some("b"), &all, &Sick::default()).unwrap_err().contains("none meets"), "b would be left again at once");
+        assert!(move_target(&s, "web.z.1", None, &all, &Sick::default()).is_err());
+    }
+
+    #[test]
+    fn removing_the_old_copy_is_never_held_back_by_the_new_copy_s_runs() {
+        let p = Paced::default();
+        let r = crate::state::Restart::default();
+        let run = Op::RunContainer { workload_id: "w".into(), image: "x".into(), name: "w".into(), command: vec![], env: Default::default(), labels: Default::default(), generation: 1, ports: vec![], volumes: vec![], limits: Default::default(), net: None, storage: vec![] };
+        let remove = Op::RemoveContainer { workload_id: "w".into() };
+        for _ in 0..4 {
+            p.acted(&pace_key("b", "w", &run), 1);
+        }
+        assert!(!p.ready(&pace_key("b", "w", &run), 1, &r), "runs in a row back off");
+        assert!(p.ready(&pace_key("a", "w", &remove), 1, &r), "the old node's copy goes at once");
+        p.acted(&pace_key("a", "w", &remove), 1);
+        assert!(!p.ready(&pace_key("a", "w", &remove), 1, &r), "a removal that keeps failing backs off on its own");
+    }
+
+    #[test]
+    fn a_drain_moves_each_workload_that_can_go_though_another_of_its_stack_cannot() {
+        let mut s = state_with(&["a", "b"]);
+        s.nodes.get_mut("a").unwrap().labels.insert("name".into(), "a".into());
+        let mut client = spec("curl", 1);
+        client.placement.constraints = vec![crate::state::Constraint { field: "node.labels.name".into(), equal: true, value: "a".into() }];
+        deploy(&mut s, "web", &svc(&[("x", spec("nginx", 1)), ("client", client)]), BTreeMap::from([("web.x.1".to_string(), "a".to_string()), ("web.client.1".to_string(), "a".to_string())]));
+        let p = drain_plan(&s, "a", &eligible(&["b"]), &Sick::default());
+        assert_eq!(p.moves, BTreeMap::from([("web.x.1".to_string(), "b".to_string())]), "{p:?}");
+        assert!(p.left["web.client.1"].contains("none meets node.labels.name==a"), "{:?}", p.left);
+    }
+
+    #[test]
+    fn a_drain_moves_what_may_move_off_its_node_live_and_says_why_the_rest_stays() {
+        let mut s = state_with(&["a", "b"]);
+        let cache = ServiceSpec { volumes: vec!["cache:/cache".into()], ..spec("redis", 1) };
+        deploy(&mut s, "web", &svc(&[("x", spec("nginx", 2)), ("c", cache)]), BTreeMap::from([("web.x.1".to_string(), "a".to_string()), ("web.x.2".to_string(), "b".to_string()), ("web.c.1".to_string(), "a".to_string())]));
+        let i = s.applied + 1;
+        s.apply_at(i, &Entry::NodeDrain { node_id: "a".into(), draining: true, at: 2 }).unwrap();
+        let p = drain_plan(&s, "a", &eligible(&["b"]), &Sick::default());
+        assert_eq!(p.moves, BTreeMap::from([("web.x.1".to_string(), "b".to_string())]));
+        assert!(p.left["web.c.1"].contains("volumes are on its node"), "{:?}", p.left);
+        let i = s.applied + 1;
+        s.apply_at(i, &Entry::WorkloadsMoved { moves: p.moves, force: false, at: 3 }).unwrap();
+        let p = drain_plan(&s, "a", &eligible(&["b"]), &Sick::default());
+        assert!(p.moves.is_empty(), "nothing more to move: {p:?}");
+        assert_eq!(p.left.keys().collect::<Vec<_>>(), ["web.c.1"]);
     }
 
     #[test]

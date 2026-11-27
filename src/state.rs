@@ -160,6 +160,17 @@ pub enum Entry {
     UpgradeStep { index: usize, state: crate::release::StepState, message: String, command_id: Option<String>, started_at: Option<Ms>, at: Ms },
     /// The running upgrade ends: done, failed, or stopped by a person (the nodes after it are left as they are).
     UpgradeEnded { state: crate::release::RunState, message: String, at: Ms },
+    /// Workloads moved on request (live migration): each to its node, as an administrator or a drain asks. One that runs
+    /// and writes no volume for one moves live: its old node keeps its copy running, and the overlay sends it there,
+    /// until the new node runs it (`WorkloadArrived`); a writer on a volume for one moves stop-first, as `StackPlaced`
+    /// does. Refused, with nothing changed, for a workload or node not known, a node being fenced or drained, or a
+    /// workload whose node is being fenced; and, unless `force`, for one pinned or with its data on its node.
+    WorkloadsMoved { moves: BTreeMap<String, String>, force: bool, at: Ms },
+    /// The new node of a live move runs it now: its old copy may go, and the overlay sends it to the new node.
+    WorkloadArrived { workload_id: String, node_id: String, at: Ms },
+    /// The node takes no new workloads (`draining`), and the leader moves what may move off it live; or it takes them
+    /// again.
+    NodeDrain { node_id: String, draining: bool, at: Ms },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +244,10 @@ pub enum Rejected {
     UpgradeBusy,
     /// No upgrade runs, or no such step.
     UpgradeUnknown,
+    WorkloadUnknown,
+    /// Pinned, or its volumes are on its node: moved only when forced.
+    NotMovable,
+    NodeDraining,
 }
 
 impl std::fmt::Display for Rejected {
@@ -277,6 +292,9 @@ impl std::fmt::Display for Rejected {
             Rejected::BadRelease => "a release has a version (x.y.z), an architecture and at least one binary by its SHA-256 and size; an upgrade is to the release's version",
             Rejected::UpgradeBusy => "an upgrade is running: wait for it, or stop it",
             Rejected::UpgradeUnknown => "no upgrade is running",
+            Rejected::WorkloadUnknown => "no such workload",
+            Rejected::NotMovable => "the workload is pinned to its node or keeps its data there: force the move to leave the data behind",
+            Rejected::NodeDraining => "the node is being drained and takes no workloads",
             Rejected::BadChannel => "a channel is named 1 to 64 of a-z, 0-9, - and _, is a webhook, email, ntfy or gotify, and tells only of events the cluster knows",
             Rejected::ChannelUnknown => "the cluster has no notification channel of that name",
             Rejected::BadSettings => "a setting is out of its range or order, or the Proxmox provider's settings do not hold",
@@ -357,6 +375,9 @@ pub struct Node {
     /// Its overlay address's last byte (G10), `<range>.0.<n>`: given at enrolment (the lowest free), kept for its life.
     #[serde(default)]
     pub overlay: Option<u8>,
+    /// Being drained: it takes no new workloads, and the leader moves what may move off it live.
+    #[serde(default)]
+    pub draining: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -996,6 +1017,10 @@ pub struct Workload {
     /// or once that node is fenced or removed (G5.5). None for a start-first service.
     #[serde(default)]
     pub leaving: Option<String>,
+    /// The node it is moving live from (`WorkloadsMoved`): that node keeps its copy running, and the overlay sends it
+    /// there, until the new node runs it (`WorkloadArrived`). Ends when that node starts fencing or goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handover: Option<String>,
     /// Its runs in a row for one spec, kept for a service with `max_attempts` so that any manager acting on it counts
     /// on from the same number (G4.5): cleared once it stays as wanted for its restart window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1014,6 +1039,7 @@ impl Workload {
     /// Placed on `to`: a move from another node remembers the node it leaves (unless start-first); back onto the node
     /// it was leaving, there is nothing left to wait for.
     fn place(&mut self, to: &str) {
+        self.handover = None;
         match self.node_id.as_deref() {
             Some(from) if from != to && !self.spec.start_first => {
                 self.leaving = Some(from.to_string());
@@ -1448,6 +1474,21 @@ impl ClusterState {
         w.leaving.as_ref().and_then(|n| self.nodes.get(n)).is_some_and(|n| !matches!(n.fencing.state, FenceState::Fenced | FenceState::AwaitingAuthorization))
     }
 
+    /// The node that answers for a workload now: the one it moves live from until the new one runs it, else its own.
+    pub fn serving_node<'a>(&'a self, w: &'a Workload) -> Option<&'a str> {
+        w.handover.as_deref().or(w.node_id.as_deref())
+    }
+
+    /// The workloads moving live off `node`, whose copy there keeps running until their new node runs them.
+    pub fn handing_over<'a>(&'a self, node: &'a str) -> impl Iterator<Item = &'a Workload> + 'a {
+        self.workloads.values().filter(move |w| w.handover.as_deref() == Some(node))
+    }
+
+    /// Whether a workload may move on request without being forced: not pinned, and none of its data on its node.
+    pub fn movable(&self, w: &Workload) -> bool {
+        matches!(self.recovery_kind(w), RecoveryKind::Stateless | RecoveryKind::SharedStorage)
+    }
+
     pub fn should_run(&self, w: &Workload) -> bool {
         self.stacks.get(&w.stack).is_some_and(|s| !s.stopped)
     }
@@ -1516,7 +1557,7 @@ impl ClusterState {
                     return Err(Rejected::NodeExists);
                 }
                 self.join_tokens.get_mut(secret_hash).expect("checked").spent_by = Some(node_id.clone());
-                self.nodes.insert(node_id.clone(), Node { id: node_id.clone(), hostname: hostname.clone(), cert_sha256: cert_sha256.clone(), prev_cert_sha256: None, enrolled_at: *at, report: None, reported_at: None, labels: BTreeMap::new(), fencing: Fencing::default(), recovered: false, overlay: None });
+                self.nodes.insert(node_id.clone(), Node { id: node_id.clone(), hostname: hostname.clone(), cert_sha256: cert_sha256.clone(), prev_cert_sha256: None, enrolled_at: *at, report: None, reported_at: None, labels: BTreeMap::new(), fencing: Fencing::default(), recovered: false, overlay: None, draining: false });
                 self.give_overlay(node_id);
             }
             Entry::NodeReported { node_id, report, at } => {
@@ -1538,6 +1579,12 @@ impl ClusterState {
                 if matches!(state, FenceState::None | FenceState::Requested) {
                     n.recovered = false;
                 }
+                // A node being fenced serves nothing: what moved live off it runs on its new node at once.
+                if *state != FenceState::None {
+                    for w in self.workloads.values_mut().filter(|w| w.handover.as_ref() == Some(node_id)) {
+                        w.handover = None;
+                    }
+                }
             }
             Entry::NodeAuthorized { node_id, by, at } => {
                 let n = self.nodes.get_mut(node_id).ok_or(Rejected::NodeUnknown)?;
@@ -1553,6 +1600,9 @@ impl ClusterState {
                 self.nodes.remove(node_id).ok_or(Rejected::NodeUnknown)?;
                 for w in self.workloads.values_mut().filter(|w| w.node_id.as_ref() == Some(node_id)) {
                     w.node_id = None;
+                }
+                for w in self.workloads.values_mut().filter(|w| w.handover.as_ref() == Some(node_id)) {
+                    w.handover = None;
                 }
                 for c in self.commands.values_mut().filter(|c| &c.node_id == node_id && !c.status.is_terminal()) {
                     c.status = CommandStatus::Rejected;
@@ -1641,7 +1691,7 @@ impl ClusterState {
                 let taken: std::collections::BTreeSet<String> = self.workloads.values().filter(|w| w.stack != *name).map(Workload::container_name).collect();
                 let mut mine = std::collections::BTreeSet::new();
                 for (id, svc, slot) in Self::wanted(name, services) {
-                    let w = Workload { id, stack: name.clone(), service: svc.clone(), slot, node_id: None, spec: services[&svc].for_workload(slot), generation: 0, host: None, leaving: None, attempts: None };
+                    let w = Workload { id, stack: name.clone(), service: svc.clone(), slot, node_id: None, spec: services[&svc].for_workload(slot), generation: 0, host: None, leaving: None, handover: None, attempts: None };
                     let n = w.container_name();
                     if taken.contains(&n) || !mine.insert(n) {
                         return Err(Rejected::NameTaken);
@@ -1689,7 +1739,7 @@ impl ClusterState {
                             }
                         }
                         None => {
-                            self.workloads.insert(id.clone(), Workload { id: id.clone(), stack: name.clone(), service: svc.clone(), slot: *slot, node_id: placements.get(id).cloned(), spec, generation: index, host: None, leaving: None, attempts: None });
+                            self.workloads.insert(id.clone(), Workload { id: id.clone(), stack: name.clone(), service: svc.clone(), slot: *slot, node_id: placements.get(id).cloned(), spec, generation: index, host: None, leaving: None, handover: None, attempts: None });
                         }
                     }
                 }
@@ -1745,6 +1795,49 @@ impl ClusterState {
                     return Err(Rejected::StorageExists);
                 }
                 self.storage.insert(storage.name.clone(), storage.clone());
+            }
+            Entry::WorkloadsMoved { moves, force, .. } => {
+                let at_rest = |s: &Self, n: &str| s.nodes.get(n).is_some_and(|n| n.fencing.state == FenceState::None);
+                for (id, to) in moves {
+                    let w = self.workloads.get(id).filter(|w| self.stacks.contains_key(&w.stack)).ok_or(Rejected::WorkloadUnknown)?;
+                    let target = self.nodes.get(to).ok_or(Rejected::NodeUnknown)?;
+                    if target.fencing.state != FenceState::None || w.node_id.as_deref().is_some_and(|n| !at_rest(self, n)) {
+                        return Err(Rejected::FenceStep);
+                    }
+                    if target.draining {
+                        return Err(Rejected::NodeDraining);
+                    }
+                    if !force && !self.movable(w) {
+                        return Err(Rejected::NotMovable);
+                    }
+                }
+                for (id, to) in moves {
+                    let w = &self.workloads[id];
+                    let serving = w.handover.clone().or_else(|| w.node_id.clone());
+                    let live = self.should_run(w) && self.exclusive_volumes(w).is_empty() && w.leaving.is_none() && serving.as_deref().is_some_and(|n| at_rest(self, n));
+                    let w = self.workloads.get_mut(id).expect("checked");
+                    if serving.as_deref() == Some(to.as_str()) {
+                        // Back to the node that never stopped serving it.
+                        w.node_id = Some(to.clone());
+                        w.handover = None;
+                        w.leaving = None;
+                    } else if live {
+                        w.node_id = Some(to.clone());
+                        w.handover = serving;
+                    } else {
+                        w.place(to);
+                    }
+                }
+            }
+            Entry::WorkloadArrived { workload_id, node_id, .. } => {
+                if let Some(w) = self.workloads.get_mut(workload_id)
+                    && w.node_id.as_deref() == Some(node_id.as_str())
+                {
+                    w.handover = None;
+                }
+            }
+            Entry::NodeDrain { node_id, draining, .. } => {
+                self.nodes.get_mut(node_id).ok_or(Rejected::NodeUnknown)?.draining = *draining;
             }
             Entry::WorkloadLeft { workload_id, node_id, .. } => {
                 if let Some(w) = self.workloads.get_mut(workload_id)
@@ -1922,6 +2015,11 @@ impl ClusterState {
                 let s = self.stacks.get_mut(name).ok_or(Rejected::StackUnknown)?;
                 s.stopped = *stopped;
                 s.updated_at = *at;
+                if *stopped {
+                    for w in self.workloads.values_mut().filter(|w| w.stack == *name) {
+                        w.handover = None;
+                    }
+                }
             }
             Entry::WorkloadsRecovered { from, moves, left, at } => {
                 if let Some(f) = from {
@@ -2758,6 +2856,116 @@ pub(crate) mod tests {
         next(&mut s, &Entry::WorkloadSettled { workload_id: "st.job.1".into(), at: 40 }).unwrap();
         assert_eq!(s.workloads["st.job.1"].attempts, None);
         next(&mut s, &Entry::WorkloadAttempted { workload_id: "gone".into(), generation: 1, at: 50 }).unwrap();
+    }
+
+    fn moved(moves: &[(&str, &str)], force: bool) -> Entry {
+        Entry::WorkloadsMoved { moves: moves.iter().map(|(w, n)| (w.to_string(), n.to_string())).collect(), force, at: 60 }
+    }
+
+    #[test]
+    fn a_live_move_keeps_the_old_copy_serving_until_the_new_one_runs() {
+        let mut s = with_nodes(&["a", "b"]);
+        next(&mut s, &deploy("st", &[("web", spec("nginx", 1))], &[("st.web.1", "a")])).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "b")], false)).unwrap();
+        let w = &s.workloads["st.web.1"];
+        assert_eq!((w.node_id.as_deref(), w.handover.as_deref(), w.leaving.as_deref()), (Some("b"), Some("a"), None), "b may run it at once, a keeps its copy");
+        assert_eq!(s.serving_node(w), Some("a"), "the overlay still sends it to a");
+        assert_eq!(s.handing_over("a").map(|w| w.id.as_str()).collect::<Vec<_>>(), ["st.web.1"]);
+
+        next(&mut s, &Entry::WorkloadArrived { workload_id: "st.web.1".into(), node_id: "a".into(), at: 61 }).unwrap();
+        assert_eq!(s.workloads["st.web.1"].handover.as_deref(), Some("a"), "only its new node says it runs there");
+        next(&mut s, &Entry::WorkloadArrived { workload_id: "st.web.1".into(), node_id: "b".into(), at: 62 }).unwrap();
+        let w = &s.workloads["st.web.1"];
+        assert_eq!((w.handover.as_deref(), s.serving_node(w)), (None, Some("b")));
+        assert_eq!(s.handing_over("a").count(), 0);
+    }
+
+    #[test]
+    fn a_live_move_back_to_the_node_it_was_leaving_ends_the_handover() {
+        let mut s = with_nodes(&["a", "b", "c"]);
+        next(&mut s, &deploy("st", &[("web", spec("nginx", 1))], &[("st.web.1", "a")])).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "b")], false)).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "a")], false)).unwrap();
+        let w = &s.workloads["st.web.1"];
+        assert_eq!((w.node_id.as_deref(), w.handover.as_deref(), w.leaving.as_deref()), (Some("a"), None, None), "a never stopped serving it");
+
+        next(&mut s, &moved(&[("st.web.1", "b")], false)).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "c")], false)).unwrap();
+        let w = &s.workloads["st.web.1"];
+        assert_eq!((w.node_id.as_deref(), w.handover.as_deref()), (Some("c"), Some("a")), "a still serves until c runs it; b's copy that never served goes");
+    }
+
+    #[test]
+    fn a_writer_on_a_volume_for_one_is_moved_stop_first() {
+        let mut s = with_nodes(&["a", "b"]);
+        next(&mut s, &Entry::StorageAdded { storage: nas() }).unwrap();
+        let db = ServiceSpec { volumes: vec!["data:/var/lib/data".into()], ..spec("postgres", 1) };
+        next(&mut s, &on_storage("app", &[("db", db)], &[("app.db.1", "a")], &[("data", "nas", Access::One)])).unwrap();
+        next(&mut s, &moved(&[("app.db.1", "b")], false)).unwrap();
+        let w = &s.workloads["app.db.1"];
+        assert_eq!((w.handover.as_deref(), w.leaving.as_deref()), (None, Some("a")), "two copies may never write it at once");
+    }
+
+    #[test]
+    fn a_stopped_stack_s_workload_moves_without_a_handover() {
+        let mut s = with_nodes(&["a", "b"]);
+        next(&mut s, &deploy("st", &[("web", spec("nginx", 1))], &[("st.web.1", "a")])).unwrap();
+        next(&mut s, &Entry::StackStopped { name: "st".into(), stopped: true, at: 55 }).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "b")], false)).unwrap();
+        assert_eq!(s.workloads["st.web.1"].handover, None, "nothing runs to hand over");
+
+        next(&mut s, &Entry::StackStopped { name: "st".into(), stopped: false, at: 56 }).unwrap();
+        next(&mut s, &Entry::WorkloadLeft { workload_id: "st.web.1".into(), node_id: "a".into(), at: 57 }).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "a")], false)).unwrap();
+        assert_eq!(s.workloads["st.web.1"].handover.as_deref(), Some("b"));
+        next(&mut s, &Entry::StackStopped { name: "st".into(), stopped: true, at: 70 }).unwrap();
+        assert_eq!(s.workloads["st.web.1"].handover, None, "stopping the stack ends the handover");
+    }
+
+    #[test]
+    fn a_handover_ends_when_its_old_node_starts_fencing_or_goes() {
+        let mut s = with_nodes(&["a", "b"]);
+        next(&mut s, &deploy("st", &[("web", spec("nginx", 1))], &[("st.web.1", "a")])).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "b")], false)).unwrap();
+        next(&mut s, &Entry::NodeFencing { node_id: "a".into(), state: FenceState::Requested, provider: "self".into(), message: String::new(), at: 61 }).unwrap();
+        let w = &s.workloads["st.web.1"];
+        assert_eq!((w.handover.as_deref(), s.serving_node(w)), (None, Some("b")), "a fencing node serves nothing");
+
+        let mut s = with_nodes(&["a", "b"]);
+        next(&mut s, &deploy("st", &[("web", spec("nginx", 1))], &[("st.web.1", "a")])).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "b")], false)).unwrap();
+        next(&mut s, &Entry::NodeRemoved { node_id: "a".into(), at: 61 }).unwrap();
+        assert_eq!(s.workloads["st.web.1"].handover, None);
+    }
+
+    #[test]
+    fn a_move_is_refused_when_it_cannot_be_made_safely() {
+        let mut s = with_nodes(&["a", "b", "c", "d"]);
+        let cache = ServiceSpec { volumes: vec!["cache:/cache".into()], ..spec("redis", 1) };
+        let pinned = ServiceSpec { ha: false, ..spec("nginx", 1) };
+        next(&mut s, &deploy("st", &[("web", spec("nginx", 1)), ("cache", cache), ("pin", pinned)], &[("st.web.1", "a"), ("st.cache.1", "a"), ("st.pin.1", "a")])).unwrap();
+        assert_eq!(s.check(&moved(&[("st.web.9", "b")], false)), Err(Rejected::WorkloadUnknown));
+        assert_eq!(s.check(&moved(&[("st.web.1", "zz")], false)), Err(Rejected::NodeUnknown));
+        assert_eq!(s.check(&moved(&[("st.cache.1", "b")], false)), Err(Rejected::NotMovable), "its data stays on a");
+        assert_eq!(s.check(&moved(&[("st.pin.1", "b")], false)), Err(Rejected::NotMovable), "pinned to its node");
+        assert_eq!(s.check(&moved(&[("st.cache.1", "b"), ("st.pin.1", "b")], true)), Ok(()), "unless forced");
+        next(&mut s, &Entry::NodeFencing { node_id: "c".into(), state: FenceState::Requested, provider: "self".into(), message: String::new(), at: 58 }).unwrap();
+        assert_eq!(s.check(&moved(&[("st.web.1", "c")], false)), Err(Rejected::FenceStep), "c is being fenced");
+        next(&mut s, &Entry::NodeDrain { node_id: "d".into(), draining: true, at: 59 }).unwrap();
+        assert_eq!(s.check(&moved(&[("st.web.1", "d")], false)), Err(Rejected::NodeDraining));
+        next(&mut s, &Entry::NodeFencing { node_id: "a".into(), state: FenceState::Requested, provider: "self".into(), message: String::new(), at: 60 }).unwrap();
+        assert_eq!(s.check(&moved(&[("st.web.1", "b")], false)), Err(Rejected::FenceStep), "recovery moves what a fencing node had");
+    }
+
+    #[test]
+    fn a_node_is_drained_and_given_back() {
+        let mut s = with_nodes(&["a"]);
+        assert!(!s.nodes["a"].draining);
+        next(&mut s, &Entry::NodeDrain { node_id: "a".into(), draining: true, at: 2 }).unwrap();
+        assert!(s.nodes["a"].draining);
+        next(&mut s, &Entry::NodeDrain { node_id: "a".into(), draining: false, at: 3 }).unwrap();
+        assert!(!s.nodes["a"].draining);
+        assert_eq!(s.check(&Entry::NodeDrain { node_id: "zz".into(), draining: true, at: 4 }), Err(Rejected::NodeUnknown));
     }
 
     #[test]

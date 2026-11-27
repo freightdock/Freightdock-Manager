@@ -24,10 +24,19 @@ pub struct Plan {
 }
 
 pub fn plan(s: &ClusterState, from: Option<&str>, eligible: &[String], sick: &crate::stacks::Sick) -> Plan {
+    plan_keeping(s, from, eligible, sick, &BTreeMap::new())
+}
+
+/// `plan`, with the workloads in `keep` left where they are for the reason given (they stay counted on their node).
+pub fn plan_keeping(s: &ClusterState, from: Option<&str>, eligible: &[String], sick: &crate::stacks::Sick, keep: &BTreeMap<String, String>) -> Plan {
     let mut out = Plan::default();
     let mut s = s.clone();
     let mut go: BTreeSet<String> = BTreeSet::new();
     for w in s.workloads.values().filter(|w| w.node_id.as_deref() == from && s.stacks.contains_key(&w.stack)) {
+        if let Some(why) = keep.get(&w.id) {
+            out.left.insert(w.id.clone(), why.clone());
+            continue;
+        }
         match (from, s.recovery_kind(w)) {
             (Some(_), RecoveryKind::Pinned) => {
                 out.left.insert(w.id.clone(), "pinned (x-freightdock ha: false): it waits for its node".into());
@@ -83,11 +92,11 @@ pub fn due(n: &Node, now: Ms, delay_ms: Ms) -> bool {
 }
 
 impl Manager {
-    /// Nodes a workload may be placed on now: with Docker, healthy as the managers agree, and not in fencing.
+    /// Nodes a workload may be placed on now: with Docker, healthy as the managers agree, not in fencing nor draining.
     pub fn eligible(&self, s: &ClusterState) -> Vec<String> {
         s.nodes
             .values()
-            .filter(|n| n.report.as_ref().is_some_and(|r| r.docker) && n.fencing.state == FenceState::None && self.sessions.liveness(&n.id).health == crate::sessions::Health::Healthy)
+            .filter(|n| n.report.as_ref().is_some_and(|r| r.docker) && n.fencing.state == FenceState::None && !n.draining && self.sessions.liveness(&n.id).health == crate::sessions::Health::Healthy)
             .map(|n| n.id.clone())
             .collect()
     }
@@ -161,7 +170,7 @@ pub(crate) mod tests {
     use crate::state::{Fencing, ServiceSpec, Stack, Workload};
 
     pub(crate) fn node(id: &str, state: FenceState, since: Ms) -> Node {
-        Node { id: id.into(), hostname: id.into(), cert_sha256: String::new(), prev_cert_sha256: None, enrolled_at: 0, report: None, reported_at: None, labels: Default::default(), fencing: Fencing { state, since, provider: "self".into(), message: String::new() }, recovered: false, overlay: None }
+        Node { id: id.into(), hostname: id.into(), cert_sha256: String::new(), prev_cert_sha256: None, enrolled_at: 0, report: None, reported_at: None, labels: Default::default(), fencing: Fencing { state, since, provider: "self".into(), message: String::new() }, recovered: false, overlay: None, draining: false }
     }
 
     /// Nodes a, b, c; stack `app` with web x2 (a, b), db with a volume (a), cron pinned (a), and `solo` on port 80 x1 (a).
@@ -180,7 +189,7 @@ pub(crate) mod tests {
         s.stacks.insert("app".into(), Stack { name: "app".into(), compose: String::new(), services: services.clone(), stopped: false, created_at: 0, updated_at: 0, net: None, exposures: vec![], nodes: vec![] , volumes: Default::default(), options: Default::default() });
         for (id, svc, slot, on) in [("app.web.1", "web", 1, "a"), ("app.web.2", "web", 2, "b"), ("app.db.1", "db", 1, "a"), ("app.cron.1", "cron", 1, "a")] {
             let sp = services[svc].for_workload(slot);
-            s.workloads.insert(id.into(), Workload { id: id.into(), stack: "app".into(), service: svc.into(), slot, node_id: Some(on.into()), spec: sp, generation: 1, host: None, leaving: None, attempts: None });
+            s.workloads.insert(id.into(), Workload { id: id.into(), stack: "app".into(), service: svc.into(), slot, node_id: Some(on.into()), spec: sp, generation: 1, host: None, leaving: None, handover: None, attempts: None });
         }
         s
     }
@@ -209,7 +218,7 @@ pub(crate) mod tests {
     fn each_workload_left_says_its_own_reason_not_another_s() {
         let mut s = cluster();
         let sp = s.stacks["app"].services["web"].for_workload(3);
-        s.workloads.insert("app.web.3".into(), Workload { id: "app.web.3".into(), stack: "app".into(), service: "web".into(), slot: 3, node_id: Some("a".into()), spec: sp, generation: 1, host: None, leaving: None, attempts: None });
+        s.workloads.insert("app.web.3".into(), Workload { id: "app.web.3".into(), stack: "app".into(), service: "web".into(), slot: 3, node_id: Some("a".into()), spec: sp, generation: 1, host: None, leaving: None, handover: None, attempts: None });
         let p = plan(&s, Some("a"), &[], &Default::default());
         assert!(p.left["app.web.1"].starts_with("no node can take it:"), "{:?}", p.left);
         assert!(p.left["app.web.3"].starts_with("it moves with its stack, and no node can take app.web.1:"), "{:?}", p.left);

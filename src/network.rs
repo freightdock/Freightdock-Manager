@@ -22,12 +22,13 @@ pub fn state_for(s: &ClusterState, node: &str, endpoint: impl Fn(&str) -> Option
         .filter(|n| n.id != node)
         .filter_map(|n| {
             let key = n.report.as_ref().map(|r| r.wg_public_key.clone()).filter(|k| !k.is_empty())?;
-            let addresses = s.node_address(&n.id).into_iter().chain(s.workloads_on(&n.id).filter_map(|w| s.address(&w.id))).map(|a| format!("{a}/32")).collect();
+            // A workload moving live is reached on its old node until its new one runs it.
+            let addresses = s.node_address(&n.id).into_iter().chain(s.workloads.values().filter(|w| s.serving_node(w) == Some(n.id.as_str())).filter_map(|w| s.address(&w.id))).map(|a| format!("{a}/32")).collect();
             Some(v1::NetworkPeer { node_id: n.id.clone(), public_key: key, endpoint: endpoint(&n.id).unwrap_or_default(), addresses })
         })
         .collect();
     let mut stacks: Vec<v1::StackNetwork> = vec![];
-    for w in s.workloads_on(node) {
+    for w in s.workloads_on(node).chain(s.handing_over(node)) {
         if stacks.iter().any(|st| st.stack == w.stack) {
             continue;
         }
@@ -88,7 +89,7 @@ pub fn exposures(s: &ClusterState, down: impl Fn(&Workload) -> bool) -> Vec<v1::
         // on the pool, where its address stays the same wherever it runs.
         // On the pool (G10.5): each on its own address.
         for e in &st.exposures {
-            let mut targets: Vec<String> = s.workloads.values().filter(|w| w.stack == st.name && w.service == e.service && w.node_id.is_some() && !down(w)).filter_map(|w| s.address(&w.id)).map(|a| format!("{a}:{}", e.container_port)).collect();
+            let mut targets: Vec<String> = s.workloads.values().filter(|w| w.stack == st.name && w.service == e.service && s.serving_node(w).is_some() && !down(w)).filter_map(|w| s.address(&w.id)).map(|a| format!("{a}:{}", e.container_port)).collect();
             targets.sort();
             out.push(v1::Exposure { stack: st.name.clone(), protocol: e.protocol.clone(), port: e.port.into(), targets, address: e.address.clone() });
         }
@@ -152,6 +153,25 @@ mod tests {
         let n3 = state_for(&s, "n3", |_| None, |_| false);
         assert_eq!(n3.peers.len(), 2, "n3 still reaches the others");
         assert!(n3.stacks.is_empty());
+    }
+
+    #[test]
+    fn a_workload_moving_live_is_reached_on_its_old_node_until_its_new_one_runs_it() {
+        let mut s = with_nodes(&["n1", "n2", "n3"]);
+        for (n, key) in [("n1", "K1"), ("n2", "K2"), ("n3", "K3")] {
+            next(&mut s, &Entry::NodeReported { node_id: n.into(), report: NodeReport { wg_public_key: key.into(), ..Default::default() }, at: 1 }).unwrap();
+        }
+        next(&mut s, &deploy("a", &[("web", spec("nginx", 1))], &[("a.web.1", "n1")])).unwrap();
+        next(&mut s, &Entry::WorkloadsMoved { moves: [("a.web.1".to_string(), "n2".to_string())].into(), force: false, at: 2 }).unwrap();
+        let addr = format!("{}/32", s.address("a.web.1").unwrap());
+        let routed_to = |s: &ClusterState| state_for(s, "n3", |_| None, |_| false).peers.into_iter().filter(|p| p.addresses.contains(&addr)).map(|p| p.node_id).collect::<Vec<_>>();
+        assert_eq!(routed_to(&s), ["n1"], "n1 still answers for it");
+        let stacks = |s: &ClusterState, n: &str| state_for(s, n, |_| None, |_| false).stacks.into_iter().map(|st| st.stack).collect::<Vec<_>>();
+        assert_eq!((stacks(&s, "n1"), stacks(&s, "n2")), (vec!["a".to_string()], vec!["a".to_string()]), "both nodes have its network meanwhile");
+
+        next(&mut s, &Entry::WorkloadArrived { workload_id: "a.web.1".into(), node_id: "n2".into(), at: 3 }).unwrap();
+        assert_eq!(routed_to(&s), ["n2"]);
+        assert!(stacks(&s, "n1").is_empty());
     }
 
     #[test]

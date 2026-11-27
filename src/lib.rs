@@ -412,7 +412,7 @@ impl Manager {
                     network::endpoint(l.peer.as_deref()?, l.via.as_deref().or(self.advertise.first().map(String::as_str)), network::WG_PORT)
                 }, |w| {
                     // Down only when its node's last report has it and not running; no report says nothing.
-                    let Some(n) = w.node_id.as_deref() else { return false };
+                    let Some(n) = s.serving_node(w) else { return false };
                     self.sessions.reported(n).is_some_and(|r| r.iter().find(|a| a.workload_id == w.id).is_none_or(|a| a.state != "running"))
                 })
             });
@@ -546,6 +546,28 @@ impl Manager {
         }
     }
 
+    /// The leader moves what may move off each draining node, live (`stacks::drain_plan`). What has nowhere to go yet
+    /// is tried again each round; what is pinned or keeps its data there stays.
+    pub async fn drain_round(&self) {
+        if self.store.leader() != Some(self.store.id) {
+            return;
+        }
+        let todo: Vec<(String, std::collections::BTreeMap<String, String>)> = self.store.read(|s| {
+            let (eligible, sick) = (self.eligible(s), self.sick(s));
+            s.nodes.values().filter(|n| n.draining && n.fencing.state == state::FenceState::None).map(|n| (n.id.clone(), stacks::drain_plan(s, &n.id, &eligible, &sick).moves)).filter(|(_, m)| !m.is_empty()).collect()
+        });
+        for (node, moves) in todo {
+            let what = moves.iter().map(|(w, n)| format!("{w} to {}", &n[..n.len().min(8)])).collect::<Vec<_>>().join(", ");
+            match self.store.propose(Entry::WorkloadsMoved { moves, force: false, at: now_ms() }).await {
+                Ok(_) => {
+                    tracing::info!(node = %node, "draining: moving {what}");
+                    self.events.push("workload_moving", Some(&node), format!("draining: moving {what}"));
+                }
+                Err(e) => tracing::debug!(node = %node, "draining: not moved: {e}"),
+            }
+        }
+    }
+
     /// The leader drops finished commands (`ClusterState::prunable`): kept an hour, and at most [`COMMANDS_KEPT`],
     /// so the state does not grow with every run. In batches, so no one entry is large.
     pub async fn prune_commands(&self) {
@@ -640,6 +662,7 @@ pub async fn housekeeping(m: Arc<Manager>) {
         }
         if ticks.is_multiple_of(5) {
             m.replace_round().await;
+            m.drain_round().await;
         }
         m.apply_settings();
         m.quorum_guard();

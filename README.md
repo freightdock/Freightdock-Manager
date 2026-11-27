@@ -237,6 +237,8 @@ a client trusts that CA alone and checks that name. `GET /v1/health` and `GET /v
 | `GET /v1/nodes`, `GET /v1/nodes/{id}` | nodes with their last report, labels (`labels` set here, `all_labels` merged), live health (from any manager that hears them) and `worker_outdated` (its worker older than this manager); one node also with `containers`, as it last reported them |
 | `PUT /v1/nodes/{id}/labels` | `{"labels": {...}}`: the node's labels, all of them |
 | `POST /v1/nodes/{id}/authorize` | lets a node that came back fenced run workloads again |
+| `GET /v1/nodes/{id}/drain`, `POST`, `DELETE` | how a drain goes; drain the node (it takes no new workloads, and what may move moves off it live); end the drain. Each answers `{draining, on_node, leaving, staying: {workload: why}, done}` (see Moving workloads) |
+| `POST /v1/workloads/{id}/move` | `{"node"?, "force"?}`: move a workload to that node (id, `name` label or hostname), or where placement puts it; 409 with why when the node may not take it, or, unless forced, when it is pinned or keeps its data on its node. Answers `{workload, node, hostname, live, from}` |
 | `DELETE /v1/nodes/{id}` | forget a node: its certificate opens nothing more, its stream is cut |
 | `POST /v1/join-tokens` | `{"ttl_s": 86400}` gives `{"token": "FDCT1-..."}`, for a worker |
 | `POST /v1/manager-tokens` | `{"ttl_s": 3600}` gives `{"token": "FDMT1-..."}`, for a manager |
@@ -392,6 +394,26 @@ never pushed goes only where it is. A failed pre-pull is tried again every round
 makes the node a candidate again; a failed run counts until its command is pruned (an hour).
 When the node runs again, the workloads that moved are removed from it. `freightdock-manager recoveries [stack]`
 shows what moved where and what stayed and why.
+
+### Moving workloads
+
+A workload is moved on request with `freightdock-manager move <workload> [node]` (or `POST
+/v1/workloads/{id}/move`, or the UI). It goes to the node named, or with none where placement would put it, never to
+a node that would not keep it (one that fails its constraints, has no room, is unhealthy, being fenced or drained).
+The move is **live**: the new node starts its copy at once while the old one keeps serving, and the overlay and the
+pool's exposures still send its address to the old node, until the new copy runs on the current spec. Then the
+traffic goes to the new node and the old copy is removed. If the new copy never runs (its image cannot be pulled,
+say), the old one keeps serving; move it back to end the move. The process is started anew, not carried over with
+its memory: connections open to the old copy end when it is removed. A writer on a volume for one (`access: one`)
+cannot run twice, so it moves stop-first: the old copy stops and lets go of the volume, then the new one runs. A
+pinned workload, or one with a volume on its node, is refused unless `--force` (`"force": true`), which leaves that
+data behind.
+
+`freightdock-manager drain <node>` (or `POST /v1/nodes/{id}/drain`, or the UI) drains a node for maintenance: it
+takes no new workloads, and the leader moves everything that may move off it, live, each to where placement puts it.
+What is pinned or keeps its data there stays, and the drain says why; what has nowhere to go yet is tried again
+every 5 seconds. `drain <node> status` says how it goes, `done` once only what stays is left; `drain <node> off`
+ends it, and what moved stays where it went. A drain survives a change of leader, as it is kept in the state.
 
 ### Shared storage
 
