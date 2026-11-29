@@ -232,6 +232,9 @@ same host. Each later goal adds its pages there (stacks with G4, and so on).
        (`POST /v1/stacks` takes `"stopped": true`).
        Install is one line per role on the node itself (2026-11-14): `install.sh first|worker|join|upgrade`, from
        the release workflow's static amd64/arm64 builds (`edge` from main, `vX.Y.Z` from tags), checked by SHA256SUMS.
+       The installer moved to its own repository, freightdock/Freightdock (2026-11-29): `first`, then one `join` line
+       for any role (a manager and a worker, a worker only, or a manager only, picked with `--as` or asked), `invite` for
+       another line, `upgrade`; this repository's `install.sh` runs it.
 4. [x] A cluster section: nodes, health, stacks, events, fencing, recoveries (the Cluster and Cluster stacks pages).
 5. [x] The managers run the UI as a system workload (G4's workloads): placed on a node, recovered when that node
        goes, on the single-node cluster too; reachable through any manager. How (2026-11-12):

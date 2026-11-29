@@ -43,27 +43,18 @@ FREIGHTDOCK_MANAGER_DATA=./data cargo run -q -- command <node> '{"op":"remove_co
 
 ## Install
 
-On each node, as root, with Docker and systemd there; one line per role:
+The installer is in [freightdock/Freightdock](https://github.com/freightdock/Freightdock), whose README has the
+whole of it. In short, on the first node, as root, with Docker and systemd there:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/freightdock/Freightdock-Manager/main/install.sh | sudo sh -s -- first
-curl -fsSL https://raw.githubusercontent.com/freightdock/Freightdock-Manager/main/install.sh | sudo sh -s -- worker 192.0.2.11 FDCT1-...
-curl -fsSL https://raw.githubusercontent.com/freightdock/Freightdock-Manager/main/install.sh | sudo sh -s -- join   192.0.2.11 FDMT1-...
-curl -fsSL https://raw.githubusercontent.com/freightdock/Freightdock-Manager/main/install.sh | sudo sh -s -- upgrade
+curl -fsSL https://raw.githubusercontent.com/freightdock/Freightdock/main/install.sh | sudo sh -s -- first
 ```
 
-`first` makes a whole cluster on its node (a manager and a worker) and prints the `worker` and `join` lines for the
-others, their tokens filled in; each token is good once, for a day, and `freightdock-manager join-token` (a worker's)
-or `manager-token` (a manager's) makes another. `join` adds a manager with a worker beside it, `worker` a worker only,
-`upgrade` puts the newest binaries in place and restarts them, settings kept. `--ui <address>` with `first` runs the
-Freightdock UI at `https://<address>`, a free address of the LAN (below); `--labels k=v,...` gives the worker its
-labels; `--advertise <address>` the address the others reach the node at, when the default route's is not it.
-
-The script takes the binaries for the node's architecture (amd64 or arm64, static, any glibc) from this repository's
-latest release, or `edge` (the newest build of main) while there is none or with `FREIGHTDOCK_VERSION=edge`, and
-checks them against the release's `SHA256SUMS`. It writes `/etc/freightdock/manager.env` and `worker.env`, which are
-the whole configuration (below), and installs wireguard-tools, nftables, arping and conntrack for the overlay where
-it can (apt, dnf or apk). The release workflow (`.github/workflows/release.yml`) builds those files.
+It prints the line for each node after it (`join <manager> FDCT1-...,FDMT1-...`), which becomes a manager and a
+worker, a worker only or a manager only (`--as both|worker|manager`, or it asks); `invite` on a manager prints a
+new line, `upgrade` takes the newest binaries. It takes the binaries from this repository's releases, built by
+`.github/workflows/release.yml`, and checks them against the release's `SHA256SUMS`. This repository's own
+`install.sh` runs that one, so the older line naming this repository still works.
 
 From source instead, over ssh from a machine with Docker (Contracts, Network, Manager and Worker checked out side by
 side):

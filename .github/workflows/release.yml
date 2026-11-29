@@ -89,12 +89,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
-          line='curl -fsSL https://raw.githubusercontent.com/${{ github.repository }}/main/install.sh | sudo sh -s -- first'
+          line='curl -fsSL https://raw.githubusercontent.com/${{ github.repository_owner }}/Freightdock/main/install.sh | sudo sh -s -- first'
           case "$GITHUB_REF" in
             refs/tags/v*)
               tag=${GITHUB_REF#refs/tags/}
               gh release create "$tag" rel/* --title "$tag" --verify-tag \
-                --notes "Install a node: \`$line\` (the README's Install says more)."
+                --notes "Install a node: \`$line\` (github.com/${{ github.repository_owner }}/Freightdock says more)."
               ;;
             refs/heads/main)
               gh release delete edge --cleanup-tag --yes 2>/dev/null || true
