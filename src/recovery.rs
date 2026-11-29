@@ -189,7 +189,7 @@ pub(crate) mod tests {
         s.stacks.insert("app".into(), Stack { name: "app".into(), compose: String::new(), services: services.clone(), stopped: false, created_at: 0, updated_at: 0, net: None, exposures: vec![], nodes: vec![] , volumes: Default::default(), options: Default::default() });
         for (id, svc, slot, on) in [("app.web.1", "web", 1, "a"), ("app.web.2", "web", 2, "b"), ("app.db.1", "db", 1, "a"), ("app.cron.1", "cron", 1, "a")] {
             let sp = services[svc].for_workload(slot);
-            s.workloads.insert(id.into(), Workload { id: id.into(), stack: "app".into(), service: svc.into(), slot, node_id: Some(on.into()), spec: sp, generation: 1, host: None, leaving: None, handover: None, attempts: None });
+            s.workloads.insert(id.into(), Workload { id: id.into(), stack: "app".into(), service: svc.into(), slot, node_id: Some(on.into()), spec: sp, generation: 1, host: None, leaving: None, handover: None, retiring: None, attempts: None });
         }
         s
     }
@@ -218,7 +218,7 @@ pub(crate) mod tests {
     fn each_workload_left_says_its_own_reason_not_another_s() {
         let mut s = cluster();
         let sp = s.stacks["app"].services["web"].for_workload(3);
-        s.workloads.insert("app.web.3".into(), Workload { id: "app.web.3".into(), stack: "app".into(), service: "web".into(), slot: 3, node_id: Some("a".into()), spec: sp, generation: 1, host: None, leaving: None, handover: None, attempts: None });
+        s.workloads.insert("app.web.3".into(), Workload { id: "app.web.3".into(), stack: "app".into(), service: "web".into(), slot: 3, node_id: Some("a".into()), spec: sp, generation: 1, host: None, leaving: None, handover: None, retiring: None, attempts: None });
         let p = plan(&s, Some("a"), &[], &Default::default());
         assert!(p.left["app.web.1"].starts_with("no node can take it:"), "{:?}", p.left);
         assert!(p.left["app.web.3"].starts_with("it moves with its stack, and no node can take app.web.1:"), "{:?}", p.left);

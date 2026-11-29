@@ -405,7 +405,7 @@ fn drain_json(m: &Manager, s: &crate::state::ClusterState, id: &str) -> Option<V
     let n = s.nodes.get(id)?;
     let plan = crate::stacks::drain_plan(s, id, &m.eligible(s), &m.sick(s));
     let on: Vec<&str> = s.workloads_on(id).map(|w| w.id.as_str()).collect();
-    let leaving: Vec<&str> = s.handing_over(id).chain(s.workloads.values().filter(|w| w.leaving.as_deref() == Some(id) && s.waits_for_old(w))).map(|w| w.id.as_str()).collect();
+    let leaving: Vec<&str> = s.handing_over(id).chain(s.retiring_on(id)).chain(s.workloads.values().filter(|w| w.leaving.as_deref() == Some(id) && s.waits_for_old(w))).map(|w| w.id.as_str()).collect();
     let to_move: Vec<&str> = on.iter().copied().filter(|w| !plan.left.contains_key(*w)).collect();
     Some(json!({
         "node": id,
@@ -1818,7 +1818,7 @@ fn node_by(s: &crate::state::ClusterState, n: &str) -> Option<String> {
 mod tests {
     #[test]
     fn a_move_says_whether_it_is_live_stop_first_or_back_where_it_never_stopped() {
-        let mut w = crate::state::Workload { id: "a.web.1".into(), stack: "a".into(), service: "web".into(), slot: 1, node_id: Some("b".into()), spec: crate::state::tests::spec("nginx", 1), generation: 1, host: None, leaving: None, handover: Some("a".into()), attempts: None };
+        let mut w = crate::state::Workload { id: "a.web.1".into(), stack: "a".into(), service: "web".into(), slot: 1, node_id: Some("b".into()), spec: crate::state::tests::spec("nginx", 1), generation: 1, host: None, leaving: None, handover: Some("a".into()), retiring: None, attempts: None };
         assert_eq!(move_outcome(&w), "live");
         (w.handover, w.leaving) = (None, Some("a".into()));
         assert_eq!(move_outcome(&w), "stop_first");
@@ -1898,7 +1898,7 @@ mod tests {
     #[test]
     fn a_workload_s_last_command_is_the_latest_on_the_node_it_is_on_now() {
         let mut s = crate::state::tests::cluster();
-        s.workloads.insert("a.web.1".into(), crate::state::Workload { id: "a.web.1".into(), stack: "a".into(), service: "web".into(), slot: 1, node_id: Some("new".into()), spec: crate::state::tests::spec("nginx", 1), generation: 1, host: None, leaving: None, handover: None, attempts: None });
+        s.workloads.insert("a.web.1".into(), crate::state::Workload { id: "a.web.1".into(), stack: "a".into(), service: "web".into(), slot: 1, node_id: Some("new".into()), spec: crate::state::tests::spec("nginx", 1), generation: 1, host: None, leaving: None, handover: None, retiring: None, attempts: None });
         let on = |id: &str, node: &str, at| CommandRecord { op: crate::state::Op::RemoveContainer { workload_id: "a.web.1".into() }, created_at: at, ..crate::state::tests::command(id, node) };
         s.commands.insert("run".into(), on("run", "new", 5));
         s.commands.insert("cleanup".into(), on("cleanup", "old", 9));

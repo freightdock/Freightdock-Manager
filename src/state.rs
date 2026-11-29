@@ -1021,10 +1021,27 @@ pub struct Workload {
     /// there, until the new node runs it (`WorkloadArrived`). Ends when that node starts fencing or goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handover: Option<String>,
+    /// The old copy of a live move once its new node runs it (`WorkloadArrived`): sent nothing new, it finishes what
+    /// it was sent until `until`, then stops with its stop grace, and is cleared once that node says it is gone
+    /// (`WorkloadLeft`). Moved back onto that node, the copy there (maybe stopping already) is never taken for the new
+    /// one: it goes first, and a new one runs. Without it the old copy was killed the moment the overlay and the pool turned to the new
+    /// one, resetting a connection still on its way to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retiring: Option<Retiring>,
     /// Its runs in a row for one spec, kept for a service with `max_attempts` so that any manager acting on it counts
     /// on from the same number (G4.5): cleared once it stays as wanted for its restart window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempts: Option<Attempts>,
+}
+
+/// How long the old copy of a live move keeps running once the new one serves: what it was sent before the overlay and
+/// the pool turned (every node hears of it within a second or two) is finished meanwhile.
+pub const RETIRE_MS: Ms = 5_000;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Retiring {
+    pub node: String,
+    pub until: Ms,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1040,6 +1057,10 @@ impl Workload {
     /// it was leaving, there is nothing left to wait for.
     fn place(&mut self, to: &str) {
         self.handover = None;
+        // An old copy retiring on `to` may be stopping already: it goes before a new one runs there.
+        if self.retiring.as_ref().is_some_and(|r| r.node != to) {
+            self.retiring = None;
+        }
         match self.node_id.as_deref() {
             Some(from) if from != to && !self.spec.start_first => {
                 self.leaving = Some(from.to_string());
@@ -1484,6 +1505,11 @@ impl ClusterState {
         self.workloads.values().filter(move |w| w.handover.as_deref() == Some(node))
     }
 
+    /// The workloads whose old copy on `node` retires after a live move: still there, finishing what it was sent.
+    pub fn retiring_on<'a>(&'a self, node: &'a str) -> impl Iterator<Item = &'a Workload> + 'a {
+        self.workloads.values().filter(move |w| w.retiring.as_ref().is_some_and(|r| r.node == node))
+    }
+
     /// Whether a workload may move on request without being forced: not pinned, and none of its data on its node.
     pub fn movable(&self, w: &Workload) -> bool {
         matches!(self.recovery_kind(w), RecoveryKind::Stateless | RecoveryKind::SharedStorage)
@@ -1584,6 +1610,9 @@ impl ClusterState {
                     for w in self.workloads.values_mut().filter(|w| w.handover.as_ref() == Some(node_id)) {
                         w.handover = None;
                     }
+                    for w in self.workloads.values_mut().filter(|w| w.retiring.as_ref().is_some_and(|r| r.node == *node_id)) {
+                        w.retiring = None;
+                    }
                 }
             }
             Entry::NodeAuthorized { node_id, by, at } => {
@@ -1603,6 +1632,9 @@ impl ClusterState {
                 }
                 for w in self.workloads.values_mut().filter(|w| w.handover.as_ref() == Some(node_id)) {
                     w.handover = None;
+                }
+                for w in self.workloads.values_mut().filter(|w| w.retiring.as_ref().is_some_and(|r| r.node == *node_id)) {
+                    w.retiring = None;
                 }
                 for c in self.commands.values_mut().filter(|c| &c.node_id == node_id && !c.status.is_terminal()) {
                     c.status = CommandStatus::Rejected;
@@ -1691,7 +1723,7 @@ impl ClusterState {
                 let taken: std::collections::BTreeSet<String> = self.workloads.values().filter(|w| w.stack != *name).map(Workload::container_name).collect();
                 let mut mine = std::collections::BTreeSet::new();
                 for (id, svc, slot) in Self::wanted(name, services) {
-                    let w = Workload { id, stack: name.clone(), service: svc.clone(), slot, node_id: None, spec: services[&svc].for_workload(slot), generation: 0, host: None, leaving: None, handover: None, attempts: None };
+                    let w = Workload { id, stack: name.clone(), service: svc.clone(), slot, node_id: None, spec: services[&svc].for_workload(slot), generation: 0, host: None, leaving: None, handover: None, retiring: None, attempts: None };
                     let n = w.container_name();
                     if taken.contains(&n) || !mine.insert(n) {
                         return Err(Rejected::NameTaken);
@@ -1739,7 +1771,7 @@ impl ClusterState {
                             }
                         }
                         None => {
-                            self.workloads.insert(id.clone(), Workload { id: id.clone(), stack: name.clone(), service: svc.clone(), slot: *slot, node_id: placements.get(id).cloned(), spec, generation: index, host: None, leaving: None, handover: None, attempts: None });
+                            self.workloads.insert(id.clone(), Workload { id: id.clone(), stack: name.clone(), service: svc.clone(), slot: *slot, node_id: placements.get(id).cloned(), spec, generation: index, host: None, leaving: None, handover: None, retiring: None, attempts: None });
                         }
                     }
                 }
@@ -1829,21 +1861,25 @@ impl ClusterState {
                     }
                 }
             }
-            Entry::WorkloadArrived { workload_id, node_id, .. } => {
+            Entry::WorkloadArrived { workload_id, node_id, at } => {
                 if let Some(w) = self.workloads.get_mut(workload_id)
                     && w.node_id.as_deref() == Some(node_id.as_str())
+                    && let Some(old) = w.handover.take()
                 {
-                    w.handover = None;
+                    w.retiring = Some(Retiring { node: old, until: at + RETIRE_MS });
                 }
             }
             Entry::NodeDrain { node_id, draining, .. } => {
                 self.nodes.get_mut(node_id).ok_or(Rejected::NodeUnknown)?.draining = *draining;
             }
             Entry::WorkloadLeft { workload_id, node_id, .. } => {
-                if let Some(w) = self.workloads.get_mut(workload_id)
-                    && w.leaving.as_deref() == Some(node_id.as_str())
-                {
-                    w.leaving = None;
+                if let Some(w) = self.workloads.get_mut(workload_id) {
+                    if w.leaving.as_deref() == Some(node_id.as_str()) {
+                        w.leaving = None;
+                    }
+                    if w.retiring.as_ref().is_some_and(|r| r.node == *node_id) {
+                        w.retiring = None;
+                    }
                 }
             }
             Entry::WorkloadAttempted { workload_id, generation, at } => {
@@ -2018,6 +2054,7 @@ impl ClusterState {
                 if *stopped {
                     for w in self.workloads.values_mut().filter(|w| w.stack == *name) {
                         w.handover = None;
+                        w.retiring = None;
                     }
                 }
             }
@@ -2878,6 +2915,43 @@ pub(crate) mod tests {
         let w = &s.workloads["st.web.1"];
         assert_eq!((w.handover.as_deref(), s.serving_node(w)), (None, Some("b")));
         assert_eq!(s.handing_over("a").count(), 0);
+    }
+
+    #[test]
+    fn the_old_copy_of_a_live_move_retires_after_the_new_one_serves() {
+        let mut s = with_nodes(&["a", "b"]);
+        next(&mut s, &deploy("st", &[("web", spec("nginx", 1))], &[("st.web.1", "a")])).unwrap();
+        next(&mut s, &moved(&[("st.web.1", "b")], false)).unwrap();
+        next(&mut s, &Entry::WorkloadArrived { workload_id: "st.web.1".into(), node_id: "b".into(), at: 62 }).unwrap();
+        let w = &s.workloads["st.web.1"];
+        assert_eq!(w.retiring, Some(Retiring { node: "a".into(), until: 62 + RETIRE_MS }), "a's copy finishes what it was sent");
+        assert_eq!(s.serving_node(w), Some("b"), "new connections go to b at once");
+        assert_eq!(s.retiring_on("a").map(|w| w.id.as_str()).collect::<Vec<_>>(), ["st.web.1"]);
+        next(&mut s, &Entry::WorkloadLeft { workload_id: "st.web.1".into(), node_id: "b".into(), at: 63 }).unwrap();
+        assert!(s.workloads["st.web.1"].retiring.is_some(), "only a says its copy is gone");
+        next(&mut s, &Entry::WorkloadLeft { workload_id: "st.web.1".into(), node_id: "a".into(), at: 64 }).unwrap();
+        assert_eq!(s.workloads["st.web.1"].retiring, None);
+
+        let arrive = |s: &mut ClusterState| {
+            next(s, &moved(&[("st.web.1", "a")], false)).unwrap();
+            next(s, &Entry::WorkloadArrived { workload_id: "st.web.1".into(), node_id: "a".into(), at: 70 }).unwrap();
+            assert_eq!(s.workloads["st.web.1"].retiring.as_ref().map(|r| r.node.as_str()), Some("b"));
+        };
+        arrive(&mut s);
+        next(&mut s, &moved(&[("st.web.1", "b")], false)).unwrap();
+        let w = &s.workloads["st.web.1"];
+        assert_eq!((w.handover.as_deref(), w.retiring.as_ref().map(|r| r.node.as_str())), (Some("a"), Some("b")), "moved back onto b: a serves while b's old copy, maybe stopping already, makes way for a new one");
+        next(&mut s, &Entry::WorkloadLeft { workload_id: "st.web.1".into(), node_id: "b".into(), at: 71 }).unwrap();
+        assert_eq!(s.workloads["st.web.1"].retiring, None);
+        next(&mut s, &Entry::WorkloadArrived { workload_id: "st.web.1".into(), node_id: "b".into(), at: 72 }).unwrap();
+        next(&mut s, &Entry::WorkloadLeft { workload_id: "st.web.1".into(), node_id: "a".into(), at: 73 }).unwrap();
+        let mut stopped = s.clone();
+        arrive(&mut s);
+        next(&mut s, &Entry::NodeFencing { node_id: "b".into(), state: FenceState::Requested, provider: "self".into(), message: String::new(), at: 74 }).unwrap();
+        assert_eq!(s.workloads["st.web.1"].retiring, None, "a fencing node serves nothing");
+        arrive(&mut stopped);
+        next(&mut stopped, &Entry::StackStopped { name: "st".into(), stopped: true, at: 75 }).unwrap();
+        assert_eq!(stopped.workloads["st.web.1"].retiring, None, "stopped: nothing of it runs");
     }
 
     #[test]

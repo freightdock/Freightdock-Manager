@@ -28,7 +28,7 @@ pub fn state_for(s: &ClusterState, node: &str, endpoint: impl Fn(&str) -> Option
         })
         .collect();
     let mut stacks: Vec<v1::StackNetwork> = vec![];
-    for w in s.workloads_on(node).chain(s.handing_over(node)) {
+    for w in s.workloads_on(node).chain(s.handing_over(node)).chain(s.retiring_on(node)) {
         if stacks.iter().any(|st| st.stack == w.stack) {
             continue;
         }
@@ -171,6 +171,8 @@ mod tests {
 
         next(&mut s, &Entry::WorkloadArrived { workload_id: "a.web.1".into(), node_id: "n2".into(), at: 3 }).unwrap();
         assert_eq!(routed_to(&s), ["n2"]);
+        assert_eq!(stacks(&s, "n1"), ["a"], "its old copy, finishing what it was sent, keeps its network");
+        next(&mut s, &Entry::WorkloadLeft { workload_id: "a.web.1".into(), node_id: "n1".into(), at: 4 }).unwrap();
         assert!(stacks(&s, "n1").is_empty());
     }
 

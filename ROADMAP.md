@@ -461,7 +461,10 @@ mode and CRIU on every worker and does not work in unprivileged containers.
        `drain <node> status` did not take a name; the answer to a move back onto the node still serving it said
        stop-first (`outcome`: live, stop_first, back). Found later: a network left on a node by a stack gone held the
        subnet the managers gave a new stack, so its workloads failed to start on that node (fixed in Worker: such a
-       network is removed when it is in the way).
+       network is removed when it is in the way). The old copy was removed with force the moment the new one served,
+       so a request still in it was cut: it now retires (`Workload.retiring`), running 5 s more and then stopped with
+       its stop grace; moved back onto that node meanwhile, a new copy runs there rather than the one stopping. A
+       stopped container's removal now makes its stack's callers forget its address too (Worker).
 
 ## Open questions for the owner
 

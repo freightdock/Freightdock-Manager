@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use freightdock_proto::v1::WorkloadState;
 
-use crate::state::{ClusterState, CommandRecord, CommandStatus, Entry, Node, Op, Resources, ServiceSpec, Workload};
+use crate::state::{ClusterState, CommandRecord, CommandStatus, Entry, Ms, Node, Op, Resources, ServiceSpec, Workload};
 use crate::{Manager, now_ms};
 
 /// What a node holds already, as placement counts it.
@@ -335,13 +335,23 @@ pub fn is_stack_workload(id: &str) -> bool {
     p.len() == 3 && !p[0].is_empty() && !p[1].is_empty() && p[2].parse::<u32>().is_ok()
 }
 
-/// What `node` needs done: (workload id, op), at most one per workload, none for a busy one.
-pub fn reconcile(s: &ClusterState, node: &str, actual: &[WorkloadState], busy: &BTreeSet<String>) -> Vec<(String, Op)> {
+/// What `node` needs done at `now`: (workload id, op), at most one per workload, none for a busy one.
+pub fn reconcile(s: &ClusterState, node: &str, actual: &[WorkloadState], busy: &BTreeSet<String>, now: Ms) -> Vec<(String, Op)> {
     let mut out = vec![];
     let mut wanted = BTreeSet::new();
     for w in s.workloads_on(node) {
         wanted.insert(w.id.as_str());
         if busy.contains(&w.id) {
+            continue;
+        }
+        // Moved back here while its old copy here retires: that copy (maybe stopping already) goes first; another
+        // node serves it meanwhile.
+        if w.retiring.as_ref().is_some_and(|r| r.node == node) {
+            match actual.iter().find(|a| a.workload_id == w.id) {
+                Some(a) if a.state == "running" => out.push((w.id.clone(), Op::StopContainer { workload_id: w.id.clone(), timeout_s: 0 })),
+                Some(_) => out.push((w.id.clone(), Op::RemoveContainer { workload_id: w.id.clone() })),
+                None => {}
+            }
             continue;
         }
         if let Some(op) = op_for(w, s.attach(w), s.storage_mounts(w), s.should_run(w), actual.iter().find(|a| a.workload_id == w.id)) {
@@ -356,6 +366,21 @@ pub fn reconcile(s: &ClusterState, node: &str, actual: &[WorkloadState], busy: &
     for w in s.handing_over(node).filter(|w| s.should_run(w)) {
         wanted.insert(w.id.as_str());
     }
+    // Moved live off this node and served by the new one: its copy here finishes what it was sent, then stops with
+    // its stop grace rather than being killed with requests still in it.
+    for w in s.retiring_on(node).filter(|w| w.node_id.as_deref() != Some(node)) {
+        if busy.contains(&w.id) {
+            wanted.insert(w.id.as_str());
+            continue;
+        }
+        let Some(a) = actual.iter().find(|a| a.workload_id == w.id) else { continue };
+        if a.state == "running" {
+            wanted.insert(w.id.as_str());
+            if w.retiring.as_ref().is_some_and(|r| now >= r.until) {
+                out.push((w.id.clone(), Op::StopContainer { workload_id: w.id.clone(), timeout_s: 0 }));
+            }
+        }
+    }
     for a in actual {
         if !wanted.contains(a.workload_id.as_str()) && is_stack_workload(&a.workload_id) && !busy.contains(&a.workload_id) {
             out.push((a.workload_id.clone(), Op::RemoveContainer { workload_id: a.workload_id.clone() }));
@@ -368,9 +393,10 @@ pub fn reconcile(s: &ClusterState, node: &str, actual: &[WorkloadState], busy: &
 /// (`WorkloadLeft`), and their new node runs them.
 pub fn left(s: &ClusterState, node: &str, actual: &[WorkloadState]) -> Vec<String> {
     let up = |a: &WorkloadState| matches!(a.state.as_str(), "running" | "restarting" | "paused" | "removing" | "created");
+    let from_here = |w: &Workload| w.leaving.as_deref() == Some(node) || w.retiring.as_ref().is_some_and(|r| r.node == node);
     s.workloads
         .values()
-        .filter(|w| w.leaving.as_deref() == Some(node) && !actual.iter().any(|a| a.workload_id == w.id && up(a)))
+        .filter(|w| from_here(w) && !actual.iter().any(|a| a.workload_id == w.id && up(a)))
         .map(|w| w.id.clone())
         .collect()
 }
@@ -379,7 +405,7 @@ pub fn left(s: &ClusterState, node: &str, actual: &[WorkloadState]) -> Vec<Strin
 /// (`WorkloadArrived`).
 pub fn arrived(s: &ClusterState, node: &str, actual: &[WorkloadState]) -> Vec<String> {
     s.workloads_on(node)
-        .filter(|w| w.handover.is_some() && actual.iter().any(|a| a.workload_id == w.id && a.state == "running" && a.generation == w.generation))
+        .filter(|w| w.handover.is_some() && w.retiring.as_ref().is_none_or(|r| r.node != node) && actual.iter().any(|a| a.workload_id == w.id && a.state == "running" && a.generation == w.generation))
         .map(|w| w.id.clone())
         .collect()
 }
@@ -524,7 +550,7 @@ impl Manager {
                 release.extend(releasable(s, node, actual).into_iter().map(|v| (node.clone(), v)));
                 gone.extend(left(s, node, actual).into_iter().map(|w| (node.clone(), w)));
                 came.extend(arrived(s, node, actual).into_iter().map(|w| (node.clone(), w)));
-                let ops = reconcile(s, node, actual, &busy);
+                let ops = reconcile(s, node, actual, &busy, now);
                 for w in s.workloads_on(node) {
                     if !busy.contains(&w.id) && !ops.iter().any(|(id, _)| *id == w.id) {
                         self.paced.settled(&w.id, w.spec.restart.window_ms);
@@ -916,7 +942,7 @@ pub(crate) mod tests {
         let i = s.applied + 1;
         let volumes = [("pg".to_string(), StackVolume { storage: "nas".into(), access: Access::One, path: None })].into();
         s.apply_at(i, &Entry::StackDeployed { name: "app".into(), compose: String::new(), services, placements: [("app.db.1".to_string(), "a".to_string())].into(), at: 1, nodes: vec![], exposures: None, volumes, options: Default::default(), stopped: false }).unwrap();
-        let ops = reconcile(&s, "a", &[], &BTreeSet::new());
+        let ops = reconcile(&s, "a", &[], &BTreeSet::new(), 0);
         let Some((_, Op::RunContainer { storage, volumes, .. })) = ops.first() else { panic!("{ops:?}") };
         assert_eq!(storage.len(), 1, "only pg is on storage; cache is local");
         assert_eq!((storage[0].volume.as_str(), storage[0].dir.as_str(), storage[0].source.as_str(), storage[0].options.as_str()), ("pg", "app/pg", "192.0.2.50:/fd", "vers=4.2"));
@@ -959,8 +985,8 @@ pub(crate) mod tests {
         let g = s.workloads["web.x.1"].generation;
         let i = s.applied + 1;
         s.apply_at(i, &Entry::WorkloadsMoved { moves: [("web.x.1".to_string(), "b".to_string())].into(), force: false, at: 2 }).unwrap();
-        assert!(matches!(reconcile(&s, "b", &[], &BTreeSet::new())[..], [(_, Op::RunContainer { .. })]), "no wait for a");
-        assert!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new()).is_empty(), "a keeps serving it meanwhile");
+        assert!(matches!(reconcile(&s, "b", &[], &BTreeSet::new(), 0)[..], [(_, Op::RunContainer { .. })]), "no wait for a");
+        assert!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new(), 0).is_empty(), "a keeps serving it meanwhile");
 
         assert!(arrived(&s, "b", &[]).is_empty());
         assert!(arrived(&s, "b", &[WorkloadState { state: "created".into(), ..running("web.x.1", g) }]).is_empty(), "made is not running");
@@ -970,8 +996,40 @@ pub(crate) mod tests {
 
         let i = s.applied + 1;
         s.apply_at(i, &Entry::WorkloadArrived { workload_id: "web.x.1".into(), node_id: "b".into(), at: 3 }).unwrap();
-        assert!(matches!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new())[..], [(_, Op::RemoveContainer { .. })]), "the old copy goes once the new runs");
         assert!(arrived(&s, "b", &[running("web.x.1", g)]).is_empty(), "said once");
+        let until = 3 + crate::state::RETIRE_MS;
+        assert!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new(), until - 1).is_empty(), "sent nothing new, the old copy finishes what it was sent");
+        assert!(matches!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new(), until)[..], [(_, Op::StopContainer { timeout_s: 0, .. })]), "then it is stopped, given its stop grace");
+        let exited = WorkloadState { state: "exited".into(), ..running("web.x.1", g) };
+        assert!(matches!(reconcile(&s, "a", std::slice::from_ref(&exited), &BTreeSet::new(), until)[..], [(_, Op::RemoveContainer { .. })]), "and removed once stopped");
+        assert!(left(&s, "a", &[running("web.x.1", g)]).is_empty());
+        assert_eq!(left(&s, "a", &[exited]), vec!["web.x.1".to_string()], "gone enough: said, so its stack's network may go");
+        assert!(reconcile(&s, "b", &[running("web.x.1", g)], &BTreeSet::new(), until).is_empty(), "the new copy is left alone");
+    }
+
+    #[test]
+    fn a_live_move_back_onto_the_node_its_old_copy_retires_from_runs_a_new_copy_there() {
+        let mut s = state_with(&["a", "b"]);
+        deploy(&mut s, "web", &svc(&[("x", spec("nginx", 1))]), BTreeMap::from([("web.x.1".to_string(), "a".to_string())]));
+        let g = s.workloads["web.x.1"].generation;
+        let mut i = s.applied;
+        let mut apply = |s: &mut ClusterState, e: Entry| {
+            i += 1;
+            s.apply_at(i, &e).unwrap();
+        };
+        apply(&mut s, Entry::WorkloadsMoved { moves: [("web.x.1".to_string(), "b".to_string())].into(), force: false, at: 2 });
+        apply(&mut s, Entry::WorkloadArrived { workload_id: "web.x.1".into(), node_id: "b".into(), at: 3 });
+        apply(&mut s, Entry::WorkloadsMoved { moves: [("web.x.1".to_string(), "a".to_string())].into(), force: false, at: 4 });
+        let stopping = running("web.x.1", g);
+        assert!(arrived(&s, "a", std::slice::from_ref(&stopping)).is_empty(), "the copy still there may be stopping: it is not the one to serve");
+        assert!(matches!(reconcile(&s, "a", std::slice::from_ref(&stopping), &BTreeSet::new(), 4)[..], [(_, Op::StopContainer { .. })]), "b serves meanwhile, so it is stopped at once");
+        let exited = WorkloadState { state: "exited".into(), ..running("web.x.1", g) };
+        assert!(matches!(reconcile(&s, "a", std::slice::from_ref(&exited), &BTreeSet::new(), 4)[..], [(_, Op::RemoveContainer { .. })]));
+        assert_eq!(left(&s, "a", &[]), vec!["web.x.1".to_string()]);
+        apply(&mut s, Entry::WorkloadLeft { workload_id: "web.x.1".into(), node_id: "a".into(), at: 5 });
+        assert!(matches!(reconcile(&s, "a", &[], &BTreeSet::new(), 5)[..], [(_, Op::RunContainer { .. })]), "then a new copy");
+        assert_eq!(arrived(&s, "a", &[running("web.x.1", g)]), vec!["web.x.1".to_string()]);
+        assert!(reconcile(&s, "b", &[running("web.x.1", g)], &BTreeSet::new(), 5).is_empty(), "b serves until then");
     }
 
     #[test]
@@ -1042,8 +1100,8 @@ pub(crate) mod tests {
         deploy(&mut s, "web", &one, BTreeMap::from([("web.x.1".to_string(), "a".to_string())]));
         let i = s.applied + 1;
         s.apply_at(i, &Entry::StackPlaced { name: "web".into(), placements: [("web.x.1".to_string(), "b".to_string())].into(), at: 2 }).unwrap();
-        assert!(reconcile(&s, "b", &[], &BTreeSet::new()).is_empty(), "the old copy may still run on a");
-        assert!(matches!(reconcile(&s, "a", &[running("web.x.1", 1)], &BTreeSet::new())[..], [(_, Op::RemoveContainer { .. })]));
+        assert!(reconcile(&s, "b", &[], &BTreeSet::new(), 0).is_empty(), "the old copy may still run on a");
+        assert!(matches!(reconcile(&s, "a", &[running("web.x.1", 1)], &BTreeSet::new(), 0)[..], [(_, Op::RemoveContainer { .. })]));
         assert!(left(&s, "a", &[running("web.x.1", 1)]).is_empty(), "still there");
         assert!(left(&s, "a", &[WorkloadState { state: "removing".into(), ..running("web.x.1", 1) }]).is_empty());
         assert_eq!(left(&s, "a", &[WorkloadState { state: "exited".into(), ..running("web.x.1", 1) }]), vec!["web.x.1".to_string()], "stopped is gone enough");
@@ -1051,7 +1109,7 @@ pub(crate) mod tests {
         assert!(left(&s, "b", &[]).is_empty(), "b left nothing");
         let i = s.applied + 1;
         s.apply_at(i, &Entry::WorkloadLeft { workload_id: "web.x.1".into(), node_id: "a".into(), at: 3 }).unwrap();
-        assert!(matches!(reconcile(&s, "b", &[], &BTreeSet::new())[..], [(_, Op::RunContainer { .. })]));
+        assert!(matches!(reconcile(&s, "b", &[], &BTreeSet::new(), 0)[..], [(_, Op::RunContainer { .. })]));
     }
 
     #[test]
@@ -1072,7 +1130,7 @@ pub(crate) mod tests {
     fn docker_publishes_no_port_not_even_the_ui_s() {
         let mut s = state_with(&["a"]);
         placed(&mut s, &[("x", published("nginx", 1, 8080))]);
-        let ports = |s: &ClusterState| match &reconcile(s, "a", &[], &BTreeSet::new())[..] {
+        let ports = |s: &ClusterState| match &reconcile(s, "a", &[], &BTreeSet::new(), 0)[..] {
             [(_, Op::RunContainer { ports, .. })] => ports.clone(),
             o => panic!("{o:?}"),
         };
@@ -1089,7 +1147,7 @@ pub(crate) mod tests {
         let mut s = state_with(&["a"]);
         placed(&mut s, &[("x", spec("nginx", 1))]);
         let g = s.workloads["web.x.1"].generation;
-        let ops = |actual: &[WorkloadState]| reconcile(&s, "a", actual, &BTreeSet::new());
+        let ops = |actual: &[WorkloadState]| reconcile(&s, "a", actual, &BTreeSet::new(), 0);
         assert!(matches!(ops(&[])[..], [(_, Op::RunContainer { .. })]), "missing");
         assert!(ops(&[running("web.x.1", g)]).is_empty(), "as wanted");
         let exited = WorkloadState { state: "exited".into(), ..running("web.x.1", g) };
@@ -1102,7 +1160,7 @@ pub(crate) mod tests {
             }
             o => panic!("{o:?}"),
         }
-        assert!(reconcile(&s, "a", &[], &BTreeSet::from(["web.x.1".to_string()])).is_empty(), "busy");
+        assert!(reconcile(&s, "a", &[], &BTreeSet::from(["web.x.1".to_string()]), 0).is_empty(), "busy");
     }
 
     #[test]
@@ -1113,10 +1171,10 @@ pub(crate) mod tests {
             let mut s = state_with(&["a"]);
             placed(&mut s, &[("x", ServiceSpec { restart: Restart { condition: when, ..Restart::default() }, ..spec("nginx", 1) })]);
             let g = s.workloads["web.x.1"].generation;
-            assert_eq!(!reconcile(&s, "a", &[exited(0, g)], &BTreeSet::new()).is_empty(), ok, "{when:?} after exit 0");
-            assert_eq!(!reconcile(&s, "a", &[exited(1, g)], &BTreeSet::new()).is_empty(), failed, "{when:?} after exit 1");
-            assert!(!reconcile(&s, "a", &[exited(0, g + 1)], &BTreeSet::new()).is_empty(), "{when:?}: a new spec runs whatever the last one did");
-            assert!(!reconcile(&s, "a", &[], &BTreeSet::new()).is_empty(), "{when:?}: a missing one is run");
+            assert_eq!(!reconcile(&s, "a", &[exited(0, g)], &BTreeSet::new(), 0).is_empty(), ok, "{when:?} after exit 0");
+            assert_eq!(!reconcile(&s, "a", &[exited(1, g)], &BTreeSet::new(), 0).is_empty(), failed, "{when:?} after exit 1");
+            assert!(!reconcile(&s, "a", &[exited(0, g + 1)], &BTreeSet::new(), 0).is_empty(), "{when:?}: a new spec runs whatever the last one did");
+            assert!(!reconcile(&s, "a", &[], &BTreeSet::new(), 0).is_empty(), "{when:?}: a missing one is run");
         }
     }
 
@@ -1149,9 +1207,9 @@ pub(crate) mod tests {
         placed(&mut s, &[("x", spec("nginx", 1))]);
         let (at, g) = (s.address("web.x.1").unwrap(), s.workloads["web.x.1"].generation);
         let w = |addresses: &[&str]| WorkloadState { addresses: addresses.iter().map(|a| a.to_string()).collect(), ..running("web.x.1", g) };
-        assert!(reconcile(&s, "a", &[w(&[&at])], &BTreeSet::new()).is_empty(), "on its address");
-        assert!(reconcile(&s, "a", &[w(&[])], &BTreeSet::new()).is_empty(), "a worker that does not report addresses: nothing to go on");
-        let ops = reconcile(&s, "a", &[w(&["172.17.0.3"])], &BTreeSet::new());
+        assert!(reconcile(&s, "a", &[w(&[&at])], &BTreeSet::new(), 0).is_empty(), "on its address");
+        assert!(reconcile(&s, "a", &[w(&[])], &BTreeSet::new(), 0).is_empty(), "a worker that does not report addresses: nothing to go on");
+        let ops = reconcile(&s, "a", &[w(&["172.17.0.3"])], &BTreeSet::new(), 0);
         assert!(matches!(&ops[..], [(_, Op::RunContainer { net: Some(n), .. })] if n.address == at), "made before the overlay: made again on it: {ops:?}");
     }
 
@@ -1159,7 +1217,7 @@ pub(crate) mod tests {
     fn a_run_puts_the_workload_on_its_stack_s_network_with_its_address_and_the_stack_s_names() {
         let mut s = state_with(&["a"]);
         placed(&mut s, &[("x", spec("nginx", 2)), ("db", spec("pg", 1))]);
-        let ops = reconcile(&s, "a", &[], &BTreeSet::new());
+        let ops = reconcile(&s, "a", &[], &BTreeSet::new(), 0);
         let net = ops.iter().find_map(|(_, o)| match o {
             Op::RunContainer { workload_id, net, .. } if workload_id == "web.x.1" => net.clone(),
             _ => None,
@@ -1179,14 +1237,14 @@ pub(crate) mod tests {
         let g = s.workloads["web.x.1"].generation;
         let i = s.applied + 1;
         s.apply_at(i, &Entry::StackStopped { name: "web".into(), stopped: true, at: 2 }).unwrap();
-        assert!(matches!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new())[..], [(_, Op::StopContainer { .. })]));
-        assert!(reconcile(&s, "a", &[], &BTreeSet::new()).is_empty(), "nothing to stop");
+        assert!(matches!(reconcile(&s, "a", &[running("web.x.1", g)], &BTreeSet::new(), 0)[..], [(_, Op::StopContainer { .. })]));
+        assert!(reconcile(&s, "a", &[], &BTreeSet::new(), 0).is_empty(), "nothing to stop");
     }
 
     #[test]
     fn a_stack_container_the_state_does_not_hold_is_removed_and_others_are_left() {
         let s = state_with(&["a"]);
-        let ops = reconcile(&s, "a", &[running("gone.x.1", 3), running("by-hand", 0)], &BTreeSet::new());
+        let ops = reconcile(&s, "a", &[running("gone.x.1", 3), running("by-hand", 0)], &BTreeSet::new(), 0);
         assert_eq!(ops.len(), 1);
         assert!(matches!(&ops[0], (id, Op::RemoveContainer { .. }) if id == "gone.x.1"));
         assert!(is_stack_workload("web.api_1.12"));
