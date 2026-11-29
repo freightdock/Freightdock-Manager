@@ -124,6 +124,7 @@ pub fn router(m: Arc<Manager>) -> Router {
         .route("/v1/cluster", get(cluster))
         .route("/v1/nodes", get(nodes))
         .route("/v1/nodes/{id}", get(node).delete(remove_node))
+        .route("/v1/managers/{id}", axum::routing::delete(remove_manager))
         .route("/v1/nodes/{id}/commands", post(create_command))
         .route("/v1/nodes/{id}/labels", axum::routing::put(set_labels))
         .route("/v1/nodes/{id}/authorize", post(authorize))
@@ -389,6 +390,18 @@ async fn remove_node(State(m): State<Arc<Manager>>, h: HeaderMap, Path(id): Path
     m.sessions.kick(&id);
     tracing::info!(node = %id, "node removed");
     m.events.push("removed", Some(&id), "removed from the cluster");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes a manager out of the cluster for good, by its raft id or its address (`GET /v1/cluster` lists both).
+async fn remove_manager(State(m): State<Arc<Manager>>, h: HeaderMap, Path(id): Path<String>) -> R<StatusCode> {
+    authed(&m, &h)?;
+    let members = m.store.members();
+    let raft_id = members.iter().find(|(r, addr)| r.to_string() == id || *addr == id).map(|(r, _)| *r).ok_or(ApiError(StatusCode::NOT_FOUND, format!("no manager {id} in the cluster")))?;
+    if m.store.voters() == [raft_id] {
+        return Err(ApiError(StatusCode::CONFLICT, "it is the last manager: a cluster keeps one".into()));
+    }
+    m.remove_manager(raft_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

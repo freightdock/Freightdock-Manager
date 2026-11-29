@@ -181,6 +181,20 @@ impl WorkerSession for SessionSvc {
         Ok(Response::new(v1::RenewResponse { cert_pem, ca_pem: m.ca.cert_pem.clone() }))
     }
 
+    /// The node whose certificate this call came with leaves the cluster: removed, as `DELETE /v1/nodes/{id}` does.
+    async fn leave(&self, req: Request<v1::LeaveRequest>) -> Result<Response<v1::LeaveReply>, Status> {
+        let m = &self.0;
+        let peer = peer_of(&req).ok_or_else(|| Status::internal("no peer"))?;
+        let cert = peer.cert.as_ref().ok_or_else(|| Status::unauthenticated("a client certificate is needed"))?;
+        let fp = sha256_hex(cert);
+        let node_id = m.store.read(|s| s.node_by_cert(&fp).map(|n| n.id.clone())).ok_or_else(|| Status::permission_denied("this certificate is not an enrolled node's"))?;
+        m.store.propose(Entry::NodeRemoved { node_id: node_id.clone(), at: now_ms() }).await.map_err(status_of)?;
+        m.sessions.kick(&node_id);
+        tracing::info!(node = %node_id, peer = %peer.addr, "a node left the cluster");
+        m.events.push("left", Some(&node_id), "left the cluster (taken off its node)");
+        Ok(Response::new(v1::LeaveReply { node_id }))
+    }
+
     async fn open(&self, req: Request<Streaming<v1::WorkerMessage>>) -> Result<Response<Self::OpenStream>, Status> {
         let m = self.0.clone();
         if m.cut_off() {

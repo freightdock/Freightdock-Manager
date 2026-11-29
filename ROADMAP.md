@@ -136,6 +136,20 @@ Ranked inside the goal:
 9. [x] One node runs it all: the manager leaves a worker join token for the worker beside it
        (`FREIGHTDOCK_MANAGER_LOCAL_WORKER_TOKEN` / `FREIGHTDOCK_JOIN_TOKEN_FILE`), and `deploy/install-node.sh` sets up
        a node as `first` (a whole cluster), `join` (manager + worker joining one) or `worker`.
+10. [x] (2026-11-29) A manager is removed (`freightdock-manager manager rm <raft-id|address>`, `DELETE
+       /v1/managers/{id}`): recorded as removed in the state (`Entry::ManagerRemoved`), then out of the membership
+       through the leader; refused for the last manager. A removed raft id is never made a voter again.
+11. [x] (2026-11-29) Only managers in the membership are heard: a Raft call from any other (removed, or lost and
+       come back after a recovery) is refused, so its old log can never win an election.
+12. [x] (2026-11-29) A majority lost for good: `freightdock-manager recover`, on one stopped manager that is left,
+       makes it the cluster on its own (its snapshot and every entry of its log after it, the same cluster id, CA
+       and settings; the old Raft folder kept aside, the lost managers recorded as removed). New managers then join
+       it. Tested: three managers, two lost, the third recovered, a lost one back with its old log kept out, a new
+       one joined.
+13. [x] (2026-11-29) A worker takes its own node out of the cluster (`freightdock-worker leave`, `WorkerSession.Leave`
+       with the node's certificate), so a node taken off is never fenced; `install.sh uninstall` (freightdock/Freightdock)
+       runs it, then takes the manager out, then the agents, their containers, the overlay and their files, with the
+       cluster's storage unmounted first.
 
 ## G4: Workloads and Compose stacks
 

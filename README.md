@@ -72,6 +72,34 @@ It works over `ssh root@<host>`, fetching the tokens itself; `LABELS=key=value,.
 With two managers, losing either stops every change (a majority of two is two), so grow from one manager to three.
 Port 7450/tcp must be open between managers and from workers to managers; nothing needs to be open on a worker.
 
+### Removing a manager, and losing most of them
+
+`freightdock-manager manager rm <raft-id|address>` (the ids are in `status`) takes a manager out of the cluster for
+good, while a majority is left to agree to it: it is recorded as removed and leaves the Raft membership, and its
+raft id is never heard or made a voter again. Uninstall it afterwards (`install.sh uninstall`), or wipe its data
+folder before it joins again as a new manager. To swap a manager of three, add the new one first, then remove the
+old.
+
+A manager that was down or cut off catches up by itself when it is back: the leader sends it the entries it missed,
+or a snapshot when they are gone, and whatever it wrote alone, never committed, is replaced. Nothing needs doing.
+
+With a majority of the managers lost for good (two of three, three of five), nothing can change, not even the
+membership: no new manager can join and no lost one can be removed. Bring the cluster back on one manager that is
+left:
+
+```sh
+systemctl stop freightdock-manager
+freightdock-manager recover        # this manager becomes the cluster on its own
+systemctl start freightdock-manager
+```
+
+It keeps the cluster id, the CA (so every worker's certificate stays good) and the state as this manager held it,
+with every entry of its log; whatever only the lost managers held is gone, and commands not yet delivered are
+dropped. While no majority is left, the workers fence themselves after their timers (their workloads stop); once the
+recovered manager hears them again they are let back in and their workloads start again. The old Raft folder is kept beside it as `raft.lost-<time>`. The lost managers are recorded as removed:
+were one to come back, it is not heard. Wipe each (or reinstall it) and join it again, then add managers until there
+are three. Run `recover` on one manager only; two would be two clusters.
+
 ## The UI
 
 `freightdock-manager ui <image> [address]` runs the Freightdock UI (the Freightdock-UI repository's image) as the

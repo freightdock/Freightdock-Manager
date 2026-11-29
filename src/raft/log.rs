@@ -147,6 +147,11 @@ impl LogStore {
         Ok(LogStore { inner: Arc::new(Mutex::new(inner)) })
     }
 
+    /// Every entry the log holds, in order (for `recover`, with no Raft running on it).
+    pub fn held(&self) -> Vec<RaftEntry> {
+        self.inner.try_lock().map(|g| g.log.values().cloned().collect()).unwrap_or_default()
+    }
+
     /// Whether this manager has ever been part of a cluster (a vote or a log).
     pub async fn is_pristine(&self) -> bool {
         let g = self.inner.lock().await;

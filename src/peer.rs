@@ -7,7 +7,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tonic::{Request, Response, Status};
 
 use freightdock_proto::token::JoinToken;
-use freightdock_proto::v1::{DockerReply, PeerDockerRequest, HeardReply, HeardRequest, AddVoterReply, AddVoterRequest, JoinReply, JoinRequest, ProposeReply, ProposeRequest, RaftReply, RaftRequest, RaftRpc, manager_peer_server::ManagerPeer};
+use freightdock_proto::v1::{DockerReply, PeerDockerRequest, HeardReply, HeardRequest, AddVoterReply, AddVoterRequest, JoinReply, JoinRequest, ProposeReply, ProposeRequest, RaftReply, RaftRequest, RaftRpc, RemoveVoterReply, RemoveVoterRequest, manager_peer_server::ManagerPeer};
 
 use crate::{Manager, now_ms};
 use crate::raft::{Snapshot, SnapshotMeta, TypeConfig, Vote};
@@ -37,7 +37,12 @@ fn reply<T: Serialize, E: std::fmt::Display>(r: Result<T, E>) -> Result<Response
 #[tonic::async_trait]
 impl ManagerPeer for PeerSvc {
     async fn raft(&self, req: Request<RaftRequest>) -> Result<Response<RaftReply>, Status> {
-        caller(&req)?;
+        let from = caller(&req)?;
+        // Only the managers in the membership are heard: not a removed one, nor one lost and come back after the
+        // cluster was recovered without it (its longer old log would win an election and undo the recovery).
+        if !self.0.store.admits(from) {
+            return Err(Status::permission_denied(format!("manager {from} is not in this cluster's membership")));
+        }
         let r = req.into_inner();
         let me = self.0.store.id;
         if r.target != me {
@@ -113,6 +118,19 @@ impl ManagerPeer for PeerSvc {
         self.0.store.add_voter_anywhere(r.raft_id, &r.addr).await.map_err(|e| Status::unavailable(e.to_string()))?;
         tracing::info!(raft_id = r.raft_id, addr = %r.addr, "a manager became a voter");
         Ok(Response::new(AddVoterReply {}))
+    }
+
+    /// A manager asks for another to be taken out of the membership, after `Manager::remove_manager` recorded it as
+    /// removed. Forwarded to the leader.
+    async fn remove_voter(&self, req: Request<RemoveVoterRequest>) -> Result<Response<RemoveVoterReply>, Status> {
+        caller(&req)?;
+        let r = req.into_inner();
+        if !self.0.store.read(|s| s.manager_removed(r.raft_id)) {
+            return Err(Status::failed_precondition("that manager is not recorded as removed"));
+        }
+        self.0.store.remove_voter_anywhere(r.raft_id).await.map_err(|e| Status::unavailable(e.to_string()))?;
+        tracing::info!(raft_id = r.raft_id, "a manager left the membership");
+        Ok(Response::new(RemoveVoterReply {}))
     }
 
     async fn heard(&self, req: Request<HeardRequest>) -> Result<Response<HeardReply>, Status> {

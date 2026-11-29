@@ -11,6 +11,7 @@ pub mod fencing;
 pub mod grpc;
 pub mod peer;
 pub mod prepull;
+pub mod quorum;
 pub mod proxmox;
 pub mod redfish;
 pub mod raft;
@@ -280,15 +281,19 @@ impl Manager {
         let ca = Arc::new(Ca::load_or_create(&ca_dir)?);
         let c = ca.clone();
         let peer_tls = tls::peer_client_config(&ca, tls::Rotating::new(move || c.manager_client_identity(raft_id), tls::RENEW_AFTER)?)?;
-        let store = Store::open(&config.data_dir, raft_id, &addr, config.bootstrap && config.join.is_none(), raft::network::Network::new(raft_id, peer_tls.clone()), Some(peer_tls.clone())).await?;
+        // A staged restore or recovery makes this manager a new cluster's first, even one that joined another once
+        // (its settings still say whom it joined).
+        let staged = backup::staged(&config.data_dir)?;
+        let bootstrap = (config.bootstrap && config.join.is_none()) || staged.is_some();
+        let store = Store::open(&config.data_dir, raft_id, &addr, bootstrap, raft::network::Network::new(raft_id, peer_tls.clone()), Some(peer_tls.clone())).await?;
         store.migrate_pre_raft(&config.data_dir).await?;
-        let restore = if config.bootstrap && store.read(|s| s.cluster_id.is_none()) { backup::staged(&config.data_dir)? } else { None };
+        let restore = if bootstrap && store.read(|s| s.cluster_id.is_none()) { staged } else { None };
         if let Some(state) = restore {
             let cluster_id = state.cluster_id.clone().unwrap_or_default();
             store.propose(Entry::StateRestored { state: Box::new(state), at: now_ms() }).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             backup::done(&config.data_dir);
             tracing::info!(%cluster_id, "brought the cluster back from a backup");
-        } else if config.bootstrap && store.read(|s| s.cluster_id.is_none()) {
+        } else if bootstrap && store.read(|s| s.cluster_id.is_none()) {
             let cluster_id = uuid::Uuid::new_v4().to_string();
             store.propose(Entry::ClusterCreated { cluster_id: cluster_id.clone(), at: now_ms() }).await.map_err(|e| anyhow::anyhow!("{e}"))?;
             tracing::info!(%cluster_id, "made a new cluster");
@@ -311,6 +316,30 @@ impl Manager {
             }
         }
         v
+    }
+
+    /// Takes manager `raft_id` out of the cluster for good: recorded as removed (so it is never heard or made a voter
+    /// again under that id), then out of the Raft membership, through the leader. Refused for the last manager; with
+    /// no majority left neither step is committed, and `freightdock-manager recover` is the way back.
+    pub async fn remove_manager(&self, raft_id: u64) -> Result<(), store::ProposeError> {
+        let voters = self.store.voters();
+        if !self.store.members().iter().any(|(id, _)| *id == raft_id) {
+            return Err(store::ProposeError::Unavailable(format!("no manager {raft_id} in the cluster")));
+        }
+        if voters == [raft_id] {
+            return Err(store::ProposeError::Unavailable("it is the last manager: a cluster keeps one".into()));
+        }
+        let lost = |e: store::ProposeError| match e {
+            store::ProposeError::Unavailable(m) if !m.contains("recover") => store::ProposeError::Unavailable(format!("{m}; with a majority of the managers lost for good, run `freightdock-manager recover` on one that is left")),
+            e => e,
+        };
+        if !self.store.read(|s| s.manager_removed(raft_id)) {
+            self.store.propose(Entry::ManagerRemoved { raft_id, at: now_ms() }).await.map_err(lost)?;
+        }
+        self.store.remove_voter_anywhere(raft_id).await.map_err(lost)?;
+        tracing::info!(raft_id, "manager removed");
+        self.events.push("manager_removed", None, format!("manager {raft_id} removed from the cluster"));
+        Ok(())
     }
 
     /// Until this manager is a voter: asks the cluster (through `via`, any manager) to make it one. A joined manager

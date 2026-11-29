@@ -9,7 +9,7 @@
 //! of the log and say nothing durable; each manager keeps liveness for the workers connected to it in memory
 //! (`sessions.rs`), and only transitions that matter (a node marked down, fenced, authorized) become entries.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -49,6 +49,9 @@ pub enum Entry {
     /// A manager token spent by a manager joining. Raft's membership is what makes it a manager; this entry makes the
     /// token good once and records who used it.
     ManagerJoined { raft_id: u64, addr: String, secret_hash: String, at: Ms },
+    /// A manager taken out of the cluster (before it leaves the Raft membership): its join no longer counts, so it
+    /// is never made a voter again, nor heard, under that raft id.
+    ManagerRemoved { raft_id: u64, at: Ms },
     CommandCreated { command: CommandRecord },
     /// A stack made or changed from its Compose file. `placements` names the node of each workload it adds (and of
     /// each it has with no node); a workload already placed stays where it is. Refused, with nothing changed, when a
@@ -192,6 +195,8 @@ pub enum Rejected {
     WorkloadBusy,
     /// A fencing step the state machine does not allow from where the node is.
     FenceStep,
+    /// A manager joining under the raft id of one that was removed.
+    ManagerRemoved,
     /// A stack or service name that is not 1 to 40 of a-z 0-9 and - (services may have _ too), starting alphanumeric.
     BadName,
     /// A container name another workload in the cluster has (its own or `<stack>-<service>-<slot>`).
@@ -258,6 +263,7 @@ impl std::fmt::Display for Rejected {
             Rejected::TokenSpent => "the join token has been used",
             Rejected::TokenExpired => "the join token has expired",
             Rejected::TokenWrongKind => "the join token is for the other kind of node (worker or manager)",
+            Rejected::ManagerRemoved => "that manager was removed from the cluster: wipe its data folder and join it again",
             Rejected::NodeExists => "a node with that id is already enrolled",
             Rejected::NodeUnknown => "no such node",
             Rejected::CommandExists => "a command with that id exists",
@@ -1180,6 +1186,9 @@ pub struct ClusterState {
     /// The index of the last entry applied.
     pub applied: u64,
     pub join_tokens: BTreeMap<String, JoinToken>,
+    /// The raft ids of the managers removed from the cluster.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub removed_managers: BTreeSet<u64>,
     pub nodes: BTreeMap<String, Node>,
     pub commands: BTreeMap<String, CommandRecord>,
     #[serde(default)]
@@ -1345,8 +1354,16 @@ pub enum RecoveryKind {
 impl ClusterState {
     /// Whether manager `raft_id` joined with a manager token (the first manager made the cluster, so never did).
     pub fn manager_joined(&self, raft_id: u64) -> bool {
+        if self.manager_removed(raft_id) {
+            return false;
+        }
         let who = format!("manager:{raft_id}");
         self.join_tokens.values().any(|t| t.spent_by.as_deref() == Some(who.as_str()))
+    }
+
+    /// Whether manager `raft_id` was removed from the cluster.
+    pub fn manager_removed(&self, raft_id: u64) -> bool {
+        self.removed_managers.contains(&raft_id)
     }
 
     /// Gives `node_id` the lowest free overlay address if it has none (a full /24 leaves it without: off the mesh).
@@ -1593,8 +1610,14 @@ impl ClusterState {
                 n.reported_at = Some(*at);
             }
             Entry::ManagerJoined { raft_id, secret_hash, at, .. } => {
+                if self.removed_managers.contains(raft_id) {
+                    return Err(Rejected::ManagerRemoved);
+                }
                 self.spendable(secret_hash, true, *at)?;
                 self.join_tokens.get_mut(secret_hash).expect("checked").spent_by = Some(format!("manager:{raft_id}"));
+            }
+            Entry::ManagerRemoved { raft_id, .. } => {
+                self.removed_managers.insert(*raft_id);
             }
             Entry::NodeFencing { node_id, state, provider, message, at } => {
                 let n = self.nodes.get_mut(node_id).ok_or(Rejected::NodeUnknown)?;
@@ -2217,6 +2240,21 @@ pub(crate) mod tests {
         assert!(!s.manager_joined(8));
         assert_eq!(s.join_tokens["m"].spent_by.as_deref(), Some("manager:9"));
         assert_eq!(s.check(&joined("m")), Err(Rejected::TokenSpent));
+    }
+
+    #[test]
+    fn a_removed_manager_is_on_record_and_never_joins_or_becomes_a_voter_again() {
+        let mut s = cluster();
+        s.apply_at(2, &Entry::JoinTokenIssued { secret_hash: "m".into(), expires_at: 1000, at: 0, for_manager: true }).unwrap();
+        s.apply_at(3, &Entry::JoinTokenIssued { secret_hash: "m2".into(), expires_at: 1000, at: 0, for_manager: true }).unwrap();
+        s.apply_at(4, &Entry::ManagerJoined { raft_id: 9, addr: "a:1".into(), secret_hash: "m".into(), at: 10 }).unwrap();
+        s.apply_at(5, &Entry::ManagerRemoved { raft_id: 9, at: 20 }).unwrap();
+        assert!(s.manager_removed(9) && !s.manager_removed(8));
+        assert!(!s.manager_joined(9), "its join no longer counts");
+        s.apply_at(6, &Entry::ManagerRemoved { raft_id: 9, at: 21 }).unwrap();
+        assert_eq!(s.check(&Entry::ManagerJoined { raft_id: 9, addr: "a:1".into(), secret_hash: "m2".into(), at: 30 }), Err(Rejected::ManagerRemoved));
+        let back: ClusterState = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(back.manager_removed(9), "kept in a snapshot");
     }
 
     #[test]

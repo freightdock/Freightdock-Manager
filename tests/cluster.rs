@@ -26,7 +26,11 @@ async fn start(join: Option<(&str, String)>) -> Running {
 }
 
 async fn start_in(dir: tempfile::TempDir, join: Option<(&str, String)>) -> Running {
-    let port = free_port();
+    start_at(dir, free_port(), join).await
+}
+
+/// A manager on `port` with the data in `dir`: as it comes back after a stop, at the same address.
+async fn start_at(dir: tempfile::TempDir, port: u16, join: Option<(&str, String)>) -> Running {
     let addr = format!("127.0.0.1:{port}");
     let join = join.map(|(a, token)| Join { addr: a.to_string(), token });
     let config = Config { data_dir: dir.path().into(), bind: addr.parse().unwrap(), api_bind: None, api_tls_bind: None, advertise: vec![addr.clone()], thresholds: Default::default(), bootstrap: join.is_none(), join: join.clone(), local_worker_token: None, fencing: Default::default() };
@@ -59,6 +63,33 @@ async fn until(what: &str, mut f: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("timed out waiting for {what}");
+}
+
+/// Stops a manager as a crash would, for good: its data folder and port, to start it again.
+async fn stop(r: Running) -> (tempfile::TempDir, u16) {
+    r.m.store.shutdown().await;
+    r.server.abort();
+    let _ = r.server.await;
+    let port = r.addr.rsplit(':').next().unwrap().parse().unwrap();
+    (r._dir, port)
+}
+
+/// A ManagerPeer client that shows the certificate of manager `raft_id` (any manager can make one: each holds the CA).
+fn as_manager(via: &Manager, raft_id: u64, addr: &str) -> freightdock_proto::v1::manager_peer_client::ManagerPeerClient<tonic::transport::Channel> {
+    let ca = via.ca.clone();
+    let rotating = freightdock_manager::tls::Rotating::new(move || ca.manager_client_identity(raft_id), freightdock_manager::tls::RENEW_AFTER).unwrap();
+    let tls = freightdock_manager::tls::peer_client_config(&via.ca, rotating).unwrap();
+    freightdock_proto::v1::manager_peer_client::ManagerPeerClient::new(freightdock_manager::tls::peer_channel(addr, tls).unwrap())
+}
+
+/// Three managers, a leader among them, every one a voter on every one.
+async fn three() -> (Running, Running, Running) {
+    let a = start(None).await;
+    let b = start(Some((&a.addr, issue(&a.m, true).await))).await;
+    until("b a voter", || a.m.store.voters().len() == 2).await;
+    let c = start(Some((&b.addr, issue(&a.m, true).await))).await;
+    until("three voters on every manager", || [&a, &b, &c].iter().all(|x| x.m.store.voters().len() == 3)).await;
+    (a, b, c)
 }
 
 fn token(hash: &str) -> Entry {
@@ -1188,4 +1219,96 @@ async fn ceph_is_set_up_step_by_step_and_its_keys_become_a_storage_kept_nowhere_
     assert_eq!((k.secret.0.as_str(), k.fence_client.as_str(), k.fence_secret.unwrap().0.as_str()), ("AQBtb3VudA==", "freightdock-fence", "AgBmZW5jZQ=="));
     assert!(!serde_json::to_string(&a.m.store.read(|s| s.commands.clone())).unwrap().contains("AQBtb3Vu"), "no command record holds a key");
     a.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_manager_is_removed_through_any_manager_and_never_comes_back_under_its_raft_id() {
+    use freightdock_proto::v1::{AddVoterRequest, RaftRequest, RaftRpc};
+    let (a, b, c) = three().await;
+    let (cid, bid) = (c.m.store.id, b.m.store.id);
+    let err = b.m.remove_manager(12345).await.unwrap_err().to_string();
+    assert!(err.contains("no manager"), "{err}");
+
+    // Through a follower's API, by address, so it is forwarded to the leader.
+    let follower = [&a, &b].into_iter().find(|x| !x.m.store.is_leader()).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = l.local_addr().unwrap().to_string();
+    tokio::spawn(freightdock_manager::serve_admin_tls(follower.m.clone(), l));
+    let admin = Some(follower.m.admin_token.as_str());
+    assert_eq!(https(&follower.m, &api, "DELETE", "/v1/managers/12345", admin).await.0, 404);
+    assert_eq!(https(&follower.m, &api, "DELETE", &format!("/v1/managers/{}", c.addr), None).await.0, 401);
+    assert_eq!(https(&follower.m, &api, "DELETE", &format!("/v1/managers/{}", c.addr), admin).await.0, 204);
+    until("c out of the membership on a and b", || [&a, &b].iter().all(|x| x.m.store.voters().len() == 2 && !x.m.store.members().iter().any(|(id, _)| *id == cid))).await;
+    assert!(!a.m.managers().contains(&c.addr), "workers are no longer told of it: {:?}", a.m.managers());
+    assert!(a.m.store.read(|s| s.manager_removed(cid)), "recorded");
+    a.m.store.propose(token("after")).await.unwrap();
+    until("the change on b", || b.m.store.read(|s| s.join_tokens.contains_key("after"))).await;
+
+    // It may not vote, nor be made a voter again, though its certificate is good.
+    let err = as_manager(&a.m, cid, &a.addr).raft(RaftRequest { target: a.m.store.id, rpc: RaftRpc::Vote as i32, payload: b"{}".to_vec() }).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+    let err = as_manager(&a.m, cid, &a.addr).add_voter(AddVoterRequest { raft_id: cid, addr: c.addr.clone() }).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+
+    // The leader itself, through the other: down to one, and the last is not removed.
+    let _ = bid;
+    until("a leader of two", || [&a, &b].iter().any(|x| x.m.store.is_leader())).await;
+    let (leader, left) = if a.m.store.is_leader() { (&a, &b) } else { (&b, &a) };
+    left.m.remove_manager(leader.m.store.id).await.unwrap();
+    until("one left alone", || left.m.store.voters() == vec![left.m.store.id] && left.m.store.is_leader()).await;
+    let err = left.m.remove_manager(left.m.store.id).await.unwrap_err().to_string();
+    assert!(err.contains("last manager"), "{err}");
+    left.m.store.propose(token("alone")).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_one_manager_left_of_three_brings_the_cluster_back_and_a_stale_one_is_kept_out() {
+    let (a, b, c) = three().await;
+    let (cluster, ca) = (a.m.store.read(|s| s.cluster_id.clone()), a.m.ca.fingerprint());
+    a.m.store.propose(token("before")).await.unwrap();
+    until("the change everywhere", || [&a, &b, &c].iter().all(|x| x.m.store.read(|s| s.join_tokens.contains_key("before")))).await;
+    let (bid, cid) = (b.m.store.id, c.m.store.id);
+    let a_addr = a.addr.clone();
+    // Two of three are lost: nothing can change.
+    let _ = stop(a).await;
+    let (c_dir, c_port) = stop(c).await;
+    assert!(b.m.store.propose(token("lost")).await.is_err());
+    let err = b.m.remove_manager(cid).await.unwrap_err().to_string();
+    assert!(err.contains("freightdock-manager recover"), "says the way back: {err}");
+    let (b_dir, b_port) = stop(b).await;
+
+    let r = freightdock_manager::quorum::recover(b_dir.path()).unwrap();
+    assert_eq!((r.cluster_id.clone(), r.managers_before.len()), (cluster.clone(), 3), "{r:?}");
+    assert!(r.lost.len() == 2 && !r.lost.contains(&bid), "{r:?}");
+    assert!(freightdock_manager::quorum::recover(b_dir.path()).unwrap_err().to_string().contains("staged"), "once");
+
+    // It comes back as the joined manager it was (its settings still say to join) and is the cluster on its own.
+    let b = start_at(b_dir, b_port, Some((&a_addr, "FDMT1-spent".into()))).await;
+    until("b leads alone", || b.m.store.is_leader() && b.m.store.voters() == vec![bid]).await;
+    assert_eq!(b.m.store.read(|s| s.cluster_id.clone()), cluster, "the same cluster");
+    assert_eq!(b.m.ca.fingerprint(), ca, "the same CA: the workers' certificates stay good");
+    assert!(b.m.store.read(|s| s.join_tokens.contains_key("before")), "what was committed is there");
+    assert!(b.m.store.read(|s| s.manager_removed(cid) && !s.manager_removed(bid)), "the lost are recorded as removed");
+    b.m.store.propose(token("after")).await.unwrap();
+
+    // A lost manager that comes back with its old log is not let in, and changes nothing: not even while the
+    // recovered one restarts, with no leader lease to turn its votes away.
+    let c = start_at(c_dir, c_port, Some((&a_addr, "FDMT1-spent".into()))).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (b_dir, b_port) = stop(b).await;
+    let b = start_at(b_dir, b_port, Some((&a_addr, "FDMT1-spent".into()))).await;
+    until("b leads alone again", || b.m.store.is_leader()).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(b.m.store.is_leader() && b.m.store.voters() == vec![bid], "{:?}", b.m.store.voters());
+    assert!(b.m.store.read(|s| s.join_tokens.contains_key("after")));
+    assert!(!c.m.store.is_leader(), "c leads nothing");
+    // Its votes are not heard at all, whichever log is the longer.
+    use freightdock_proto::v1::{RaftRequest, RaftRpc};
+    let err = as_manager(&b.m, cid, &b.addr).raft(RaftRequest { target: bid, rpc: RaftRpc::Vote as i32, payload: b"{}".to_vec() }).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::PermissionDenied, "{err:?}");
+
+    // New managers join it.
+    let d = start(Some((&b.addr, issue(&b.m, true).await))).await;
+    until("d a voter", || b.m.store.voters().len() == 2).await;
+    d.m.store.propose(token("with d")).await.unwrap();
 }

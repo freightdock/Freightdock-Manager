@@ -61,6 +61,11 @@ freightdock-manager settings redfish fingerprint <host[:port]>   the certificate
 freightdock-manager settings backup-passphrase [off]   the passphrase the scheduled backups are sealed with
                                        (read from FREIGHTDOCK_BACKUP_PASSPHRASE or the first line of stdin)
 freightdock-manager backup <file>           a backup of the cluster (its state and CA), sealed with the passphrase
+freightdock-manager manager rm <raft-id|address>   take a manager out of the cluster for good (`status` lists
+                                       them); then uninstall it, or wipe its data folder before it joins again
+freightdock-manager recover                 with a majority of the managers lost for good, on one manager that is
+                                       left, stopped: make it the cluster on its own (same cluster, CA and state),
+                                       then start it and join new managers to it. Never on more than one
 freightdock-manager restore <file>          on a new manager, before its first start: bring the backed up cluster
                                        back (its CA and state); then start it as a new cluster's first manager
 freightdock-manager docker <node> <action> [target] [k=v ...]   a node's Docker through its worker: info,
@@ -579,6 +584,24 @@ async fn main() -> Result<()> {
             let bytes = call_bytes(&config, reqwest::Method::POST, "/v1/backup", Some(serde_json::json!({ "passphrase": passphrase()? }))).await?;
             freightdock_manager::ca::write_private(std::path::Path::new(file), &bytes)?;
             println!("wrote {file} ({} bytes): keep it and its passphrase apart", bytes.len());
+            Ok(())
+        }
+        Some("manager") => {
+            let (Some("rm"), Some(id)) = (args.get(1).map(String::as_str), args.get(2)) else { bail!("{USAGE}") };
+            call(&config, reqwest::Method::DELETE, &format!("/v1/managers/{id}"), None).await?;
+            println!("manager {id} removed: uninstall it, or wipe its data folder before it joins again");
+            Ok(())
+        }
+        Some("recover") => {
+            // Only on a stopped manager: a running one holds the Raft folder this moves aside.
+            if std::net::TcpStream::connect_timeout(&config.bind, std::time::Duration::from_secs(1)).is_ok() {
+                bail!("a manager answers on {}: stop this one first (systemctl stop freightdock-manager)", config.bind);
+            }
+            let r = freightdock_manager::quorum::recover(&config.data_dir)?;
+            println!("cluster {} is ready to come back on this manager alone, with the state up to log entry {}", r.cluster_id.unwrap_or_default(), r.applied);
+            println!("the old Raft folder is kept in {}", r.kept.display());
+            println!("the managers lost ({}) are removed: wipe each before it joins again", r.lost.iter().map(u64::to_string).collect::<Vec<_>>().join(", "));
+            println!("now start this manager (systemctl start freightdock-manager), then join new managers to it");
             Ok(())
         }
         Some("restore") => {

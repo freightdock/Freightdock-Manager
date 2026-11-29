@@ -60,6 +60,8 @@ const COMMIT_WAIT: Duration = Duration::from_secs(5);
 /// means the others are gone or cut off.
 const QUORUM_STALE: Duration = Duration::from_secs(3);
 const LEADER_WAIT: Duration = Duration::from_secs(5);
+/// How long a membership change may wait to be committed (it takes two: the joint configuration, then the new one).
+const MEMBERSHIP_WAIT: Duration = Duration::from_secs(15);
 
 impl Store {
     /// The store in `<dir>/raft`, as Raft node `id` reachable at `addr`. A manager that has never been in a cluster
@@ -252,6 +254,55 @@ impl Store {
             Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => Err(ProposeError::NotLeader(f.leader_node.map(|n| n.addr))),
             Err(e) => Err(not_leader(&e)),
         }
+    }
+
+    /// Takes manager `id` out of the membership, as a voter and as a node, so no message goes to it again. On the
+    /// leader only. It needs a majority of the managers as they are now and as they will be: with fewer, it is not
+    /// committed, and only `freightdock-manager recover` (on one that is left) brings the cluster back.
+    pub async fn remove_voter(&self, id: NodeId) -> Result<(), ProposeError> {
+        let voters = self.voters();
+        let change = if voters.contains(&id) {
+            if voters.len() == 1 {
+                return Err(ProposeError::Unavailable("it is the last manager: a cluster keeps one".into()));
+            }
+            openraft::ChangeMembers::RemoveVoters(std::collections::BTreeSet::from([id]))
+        } else if self.members().iter().any(|(m, _)| *m == id) {
+            openraft::ChangeMembers::RemoveNodes(std::collections::BTreeSet::from([id]))
+        } else {
+            return Ok(());
+        };
+        let changed = tokio::time::timeout(MEMBERSHIP_WAIT, self.raft.change_membership(change, false)).await.map_err(|_| {
+            ProposeError::Unavailable(format!("no quorum: the membership change was not committed within {}s; with a majority of the managers lost, run `freightdock-manager recover` on one that is left", MEMBERSHIP_WAIT.as_secs()))
+        })?;
+        match changed {
+            Ok(_) => Ok(()),
+            Err(RaftError::APIError(ClientWriteError::ForwardToLeader(f))) => Err(ProposeError::NotLeader(f.leader_node.map(|n| n.addr))),
+            Err(e) => Err(ProposeError::Unavailable(e.to_string())),
+        }
+    }
+
+    /// `remove_voter` wherever the leader is: here, or handed to it (`ManagerPeer.RemoveVoter`).
+    pub async fn remove_voter_anywhere(&self, id: NodeId) -> Result<(), ProposeError> {
+        use freightdock_proto::v1::{RemoveVoterRequest, manager_peer_client::ManagerPeerClient};
+        match self.remove_voter(id).await {
+            Err(ProposeError::NotLeader(Some(leader))) => {
+                let tls = self.peer_tls.clone().ok_or_else(|| ProposeError::Unavailable("this manager cannot reach the others".into()))?;
+                let ch = crate::tls::peer_channel(&leader, tls).map_err(|e| ProposeError::Unavailable(format!("{e:#}")))?;
+                tokio::time::timeout(MEMBERSHIP_WAIT + Duration::from_secs(5), ManagerPeerClient::new(ch).remove_voter(RemoveVoterRequest { raft_id: id }))
+                    .await
+                    .map_err(|_| ProposeError::Unavailable(format!("the leader at {leader} did not answer")))?
+                    .map_err(|s| ProposeError::Unavailable(format!("the leader at {leader}: {}", s.message())))?;
+                Ok(())
+            }
+            Err(ProposeError::NotLeader(None)) => Err(ProposeError::Unavailable("no leader elected".into())),
+            other => other,
+        }
+    }
+
+    /// Whether manager `id` is in the membership this manager knows (any manager, before it was ever in one).
+    pub fn admits(&self, id: NodeId) -> bool {
+        let m = self.members();
+        m.is_empty() || m.iter().any(|(m, _)| *m == id)
     }
 
     /// The Raft id of the leader as this manager knows it now.

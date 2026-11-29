@@ -55,6 +55,25 @@ pub fn config() -> openraft::Config {
     }
 }
 
+/// The cluster state a stopped manager's Raft folder holds: its last snapshot with every entry of the log after it
+/// applied, committed or not (with the other managers lost, none of them can be outvoted any more), and the voters of
+/// the last membership in it.
+pub fn last_state(dir: &std::path::Path) -> std::io::Result<(crate::state::ClusterState, Vec<NodeId>)> {
+    let (mut state, last, mut membership) = sm::StateMachine::open(dir)?.image();
+    let from = last.map(|l| l.index + 1).unwrap_or(0);
+    for e in log::LogStore::open(dir)?.held().into_iter().filter(|e| e.log_id.index >= from) {
+        match e.payload {
+            openraft::EntryPayload::Normal(entry) => {
+                // A refused entry changes nothing, as when Raft applies it.
+                let _ = state.apply_at(e.log_id.index, &entry);
+            }
+            openraft::EntryPayload::Membership(m) => membership = Membership::new(Some(e.log_id), m),
+            openraft::EntryPayload::Blank => {}
+        }
+    }
+    Ok((state, membership.membership().voter_ids().collect()))
+}
+
 pub fn io_err(e: impl std::fmt::Display) -> std::io::Error {
     std::io::Error::other(e.to_string())
 }

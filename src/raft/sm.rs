@@ -60,6 +60,12 @@ impl StateMachine {
         Ok(StateMachine { inner: Arc::new(Mutex::new(Inner { now, snapshot })), path: Some(path), commands: tokio::sync::broadcast::channel(1024).0 })
     }
 
+    /// The state, the last log id it holds and the membership, as the last snapshot left them.
+    pub fn image(&self) -> (ClusterState, Option<LogId>, Membership) {
+        let g = self.inner.lock().expect("sm lock");
+        (g.now.state.clone(), g.now.last_applied, g.now.membership.clone())
+    }
+
     /// Commands as they are applied from now on.
     pub fn commands(&self) -> tokio::sync::broadcast::Receiver<CommandRecord> {
         self.commands.subscribe()
