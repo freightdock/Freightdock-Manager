@@ -135,7 +135,7 @@ impl ManagerPeer for PeerSvc {
 
     async fn heard(&self, req: Request<HeardRequest>) -> Result<Response<HeardReply>, Status> {
         caller(&req)?;
-        Ok(Response::new(HeardReply { nodes: self.0.sessions.connected(), version: env!("CARGO_PKG_VERSION").into() }))
+        Ok(Response::new(HeardReply { nodes: self.0.sessions.heard_report(), version: env!("CARGO_PKG_VERSION").into() }))
     }
 
     type ShellStream = tokio_stream::wrappers::ReceiverStream<Result<freightdock_proto::v1::ShellUp, Status>>;

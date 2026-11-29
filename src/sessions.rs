@@ -102,12 +102,16 @@ pub struct Sessions {
     inner: Mutex<(u64, HashMap<String, Session>)>,
     /// Per other manager (by address): when it last reported, and what.
     remote: Mutex<HashMap<String, (Instant, Vec<HeardNode>)>>,
+    /// Nodes whose stream here ended, when each was last heard and from where: a stream ending is not silence, so
+    /// such a node goes suspect and unreachable as one that fell silent would, not at once (a worker restarting comes
+    /// back within seconds, and must not be fenced for it). Gone when it connects again or is removed.
+    ended: Mutex<HashMap<String, (Instant, String)>>,
     thresholds: std::sync::RwLock<Thresholds>,
 }
 
 impl Sessions {
     pub fn new(thresholds: Thresholds) -> Self {
-        Sessions { inner: Mutex::default(), remote: Mutex::default(), thresholds: std::sync::RwLock::new(thresholds) }
+        Sessions { inner: Mutex::default(), remote: Mutex::default(), ended: Mutex::default(), thresholds: std::sync::RwLock::new(thresholds) }
     }
 
     pub fn thresholds(&self) -> Thresholds {
@@ -130,6 +134,7 @@ impl Sessions {
         g.0 += 1;
         let generation = g.0;
         let now = Instant::now();
+        self.ended.lock().expect("ended lock").remove(node);
         if let Some(old) = g.1.insert(node.to_string(), Session { generation, tx, last_heard: now, connected_at: now, resources: None, peer, fresh: workloads.is_some(), workloads, fenced, network: None, overlay: None, traffic: None, storage: None, usage: None }) {
             end(&old, "a newer stream from this node replaced this one");
         }
@@ -139,13 +144,20 @@ impl Sessions {
     /// Ends `node`'s stream if it is still the one of `generation`.
     pub fn close(&self, node: &str, generation: u64) {
         let mut g = self.inner.lock().expect("sessions lock");
-        if g.1.get(node).is_some_and(|s| s.generation == generation) {
-            g.1.remove(node);
+        if g.1.get(node).is_some_and(|s| s.generation == generation)
+            && let Some(s) = g.1.remove(node)
+        {
+            let mut ended = self.ended.lock().expect("ended lock");
+            // Long silent ones are told as unreachable by their absence as well; the list stays small.
+            let keep = self.thresholds().unreachable * 10;
+            ended.retain(|_, (at, _)| at.elapsed() < keep);
+            ended.insert(node.to_string(), (s.last_heard, s.peer));
         }
     }
 
     /// Ends `node`'s stream whatever its generation (the node was removed).
     pub fn kick(&self, node: &str) {
+        self.ended.lock().expect("ended lock").remove(node);
         if let Some(s) = self.inner.lock().expect("sessions lock").1.remove(node) {
             end(&s, "this node was removed from the cluster");
         }
@@ -331,13 +343,27 @@ impl Sessions {
             .collect()
     }
 
+    /// What this manager tells the others it hears (`ManagerPeer.Heard`): the nodes connected here, and those whose
+    /// stream here ended lately, with when each was last heard (and nothing else of them).
+    pub fn heard_report(&self) -> Vec<HeardNode> {
+        let mut v = self.connected();
+        let keep = self.thresholds().unreachable * 10;
+        let ended: Vec<(String, Instant, String)> = self.ended.lock().expect("ended lock").iter().filter(|(_, (at, _))| at.elapsed() < keep).map(|(id, (at, peer))| (id.clone(), *at, peer.clone())).collect();
+        let here: Vec<String> = v.iter().map(|n| n.node_id.clone()).collect();
+        for (id, at, peer) in ended.into_iter().filter(|(id, _, _)| !here.contains(id)) {
+            v.push(HeardNode { node_id: id.clone(), heard_ms_ago: at.elapsed().as_millis() as u64, connected_for_ms: 0, peer: peer.clone(), resources: None, workloads: None, network: None, traffic: None, storage: None, usage: None });
+        }
+        v
+    }
+
     /// The node's liveness from the freshest word any manager has of it: this one's own session, or another's report
     /// (aged by how long ago that report came).
     pub fn liveness(&self, node: &str) -> Liveness {
         let mine = {
             let g = self.inner.lock().expect("sessions lock");
             g.1.get(node).map(|s| (None, s.last_heard.elapsed(), s.connected_at.elapsed(), s.peer.clone(), s.resources))
-        };
+        }
+        .or_else(|| self.ended.lock().expect("ended lock").get(node).map(|(at, peer)| (None, at.elapsed(), Duration::ZERO, peer.clone(), None)));
         let theirs = {
             let g = self.remote.lock().expect("remote lock");
             g.iter()
@@ -389,7 +415,37 @@ mod tests {
         s.close("n", g1);
         assert_eq!(s.liveness("n").peer.as_deref(), Some("b"));
         s.close("n", g2);
+        assert_eq!(s.liveness("n").health, Health::Healthy, "only just heard: a stream ending is not silence yet");
+    }
+
+    #[test]
+    fn a_node_whose_stream_ended_goes_unreachable_only_as_a_silent_one_would() {
+        // A worker restarting (an upgrade, systemd) ends its stream and comes back within seconds: it must not look
+        // unreachable, and be fenced, the moment the stream ends.
+        let s = Sessions::new(Thresholds { heartbeat: Duration::from_millis(20), suspect: Duration::from_millis(100), unreachable: Duration::from_millis(250) });
+        let (tx, _rx) = mpsc::channel(1);
+        let g = s.open("n", tx, "192.0.2.9:1".into(), None);
+        s.close("n", g);
+        assert_eq!(s.liveness("n").health, Health::Healthy);
+        assert!(s.connected().is_empty(), "no stream held here");
+        let told = s.heard_report();
+        assert_eq!(told.len(), 1, "the others are told when it was last heard here");
+        assert!(told[0].workloads.is_none() && told[0].connected_for_ms == 0);
+        std::thread::sleep(Duration::from_millis(130));
+        assert_eq!(s.liveness("n").health, Health::Suspect);
+        std::thread::sleep(Duration::from_millis(150));
         assert_eq!(s.liveness("n").health, Health::Unreachable);
+
+        // Back: its new stream counts, and the old silence is forgotten.
+        let (tx, _rx) = mpsc::channel(1);
+        s.open("n", tx, "192.0.2.9:2".into(), None);
+        assert_eq!(s.liveness("n").health, Health::Healthy);
+        assert_eq!(s.heard_report().len(), 1);
+
+        // A removed node is gone at once.
+        s.kick("n");
+        assert_eq!(s.liveness("n").health, Health::Unreachable);
+        assert!(s.heard_report().is_empty());
     }
 
     fn heard(node: &str, ms: u64) -> HeardNode {
