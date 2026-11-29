@@ -1241,6 +1241,16 @@ async fn a_manager_is_removed_through_any_manager_and_never_comes_back_under_its
     until("c out of the membership on a and b", || [&a, &b].iter().all(|x| x.m.store.voters().len() == 2 && !x.m.store.members().iter().any(|(id, _)| *id == cid))).await;
     assert!(!a.m.managers().contains(&c.addr), "workers are no longer told of it: {:?}", a.m.managers());
     assert!(a.m.store.read(|s| s.manager_removed(cid)), "recorded");
+    // c sees it was removed and leaves: its workers sent away, its Raft stopped (no more votes asked of the others).
+    for _ in 0..200 {
+        c.m.quorum_guard();
+        if c.m.left_cluster() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(c.m.left_cluster() && c.m.cut_off(), "c knows it is out");
+    assert!(!b.m.left_cluster() && !a.m.left_cluster());
     a.m.store.propose(token("after")).await.unwrap();
     until("the change on b", || b.m.store.read(|s| s.join_tokens.contains_key("after"))).await;
 

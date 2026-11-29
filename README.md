@@ -76,7 +76,9 @@ Port 7450/tcp must be open between managers and from workers to managers; nothin
 
 `freightdock-manager manager rm <raft-id|address>` (the ids are in `status`) takes a manager out of the cluster for
 good, while a majority is left to agree to it: it is recorded as removed and leaves the Raft membership, and its
-raft id is never heard or made a voter again. Uninstall it afterwards (`install.sh uninstall`), or wipe its data
+raft id is never heard or made a voter again. A removed manager that is still running sees it once the removal
+reaches it: it sends its workers away, stops its Raft (so it asks the others for nothing) and logs that it is out.
+Uninstall it afterwards (`install.sh uninstall`), or wipe its data
 folder before it joins again as a new manager. To swap a manager of three, add the new one first, then remove the
 old.
 

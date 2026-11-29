@@ -161,6 +161,8 @@ pub struct Manager {
     pub started: std::time::Instant,
     /// Since when this manager has been cut off from a majority of managers, if it is.
     cut_off_since: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Set once this manager sees it was removed from the cluster: it is cut off for good and its Raft is stopped.
+    left: std::sync::atomic::AtomicBool,
     /// Nodes a fencing provider is working on here.
     fence_tasks: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The leader's CephFS evictions in hand (G12.6, `ceph::evict_round`).
@@ -301,7 +303,7 @@ impl Manager {
         let manager_id = kept(&config.data_dir.join("manager.id"), || uuid::Uuid::new_v4().to_string())?;
         let admin_token = kept(&config.data_dir.join("admin.token"), || hex::encode(rand::random::<[u8; 32]>()))?;
         let commands = store.commands();
-        let m = Arc::new(Manager { store, events: Default::default(), sessions: Sessions::new(config.thresholds), ca, manager_id, advertise: config.advertise.clone(), admin_token, peer_tls, peer_channels: Default::default(), local_worker_token: config.local_worker_token.clone(), paced: Default::default(), own: settings::Settings::of(&config.thresholds, &config.fencing), local: config.local(), timers_sent: Default::default(), started: std::time::Instant::now(), cut_off_since: Default::default(), fence_tasks: Default::default(), evictions: Default::default(), data_dir: config.data_dir.clone(), docker_waits: Default::default(), shell_waits: Default::default(), peer_versions: Default::default(), notifier: Default::default(), prepulling: Default::default(), prepull_failed: Default::default() });
+        let m = Arc::new(Manager { store, events: Default::default(), sessions: Sessions::new(config.thresholds), ca, manager_id, advertise: config.advertise.clone(), admin_token, peer_tls, peer_channels: Default::default(), local_worker_token: config.local_worker_token.clone(), paced: Default::default(), own: settings::Settings::of(&config.thresholds, &config.fencing), local: config.local(), timers_sent: Default::default(), started: std::time::Instant::now(), cut_off_since: Default::default(), left: Default::default(), fence_tasks: Default::default(), evictions: Default::default(), data_dir: config.data_dir.clone(), docker_waits: Default::default(), shell_waits: Default::default(), peer_versions: Default::default(), notifier: Default::default(), prepulling: Default::default(), prepull_failed: Default::default() });
         tokio::spawn(deliver_applied(Arc::downgrade(&m), commands));
         Ok(m)
     }
@@ -527,11 +529,28 @@ impl Manager {
     /// worker streams and ends those it has: a worker that hears only it is, for the cluster, cut off too, and must
     /// count down to fencing instead of believing it is heard (G6).
     pub fn cut_off(&self) -> bool {
-        self.cut_off_since.lock().expect("cut off lock").is_some_and(|at| at.elapsed() >= CUT_OFF_GRACE)
+        self.left_cluster() || self.cut_off_since.lock().expect("cut off lock").is_some_and(|at| at.elapsed() >= CUT_OFF_GRACE)
+    }
+
+    /// Whether this manager was removed from the cluster (`manager rm`) and has stopped taking part in it.
+    pub fn left_cluster(&self) -> bool {
+        self.left.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Notes whether this manager is with a majority now, and sends its workers away once it has not been for long.
+    /// A manager that sees it was removed leaves: its workers are sent away and its Raft stopped, so it asks the
+    /// others for no more votes; it keeps answering its admin API, which says so.
     pub fn quorum_guard(&self) {
+        let id = self.store.id;
+        if !self.left_cluster() && self.store.read(|s| s.manager_removed(id)) {
+            self.left.store(true, std::sync::atomic::Ordering::Relaxed);
+            tracing::warn!("this manager was removed from the cluster: it takes no part in it now; uninstall it, or wipe its data folder before it joins again");
+            self.events.push("manager_removed", None, "this manager was removed from the cluster and stopped taking part".to_string());
+            self.sessions.kick_all();
+            let raft = self.store.raft.clone();
+            tokio::spawn(async move { let _ = raft.shutdown().await; });
+            return;
+        }
         let ok = self.store.in_quorum();
         {
             let mut g = self.cut_off_since.lock().expect("cut off lock");

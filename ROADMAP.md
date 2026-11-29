@@ -150,6 +150,8 @@ Ranked inside the goal:
        with the node's certificate), so a node taken off is never fenced; `install.sh uninstall` (freightdock/Freightdock)
        runs it, then takes the manager out, then the agents, their containers, the overlay and their files, with the
        cluster's storage unmounted first.
+14. [x] (2026-11-30) A removed manager that is still running sees its removal in the state and leaves: its workers
+       sent away, its Raft stopped, an event and a log line saying so; it counts as cut off from then on.
 
 ## G4: Workloads and Compose stacks
 
