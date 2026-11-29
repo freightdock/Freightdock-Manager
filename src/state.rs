@@ -1587,7 +1587,7 @@ impl ClusterState {
                 self.applied = index;
                 for c in self.commands.values_mut().filter(|c| !c.status.is_terminal()) {
                     c.status = CommandStatus::Expired;
-                    c.message = "restored from a backup: not sent".into();
+                    c.message = "not sent: the cluster was restored from a backup or recovered".into();
                     c.updated_at = *at;
                 }
             }
