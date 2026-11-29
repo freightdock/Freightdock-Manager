@@ -351,22 +351,41 @@ pub fn arch_name(a: &str) -> String {
 }
 
 impl Manager {
-    /// A binary of the release, streamed (WorkerSession.Fetch and ManagerPeer.Fetch).
-    pub fn serve_binary(&self, sha256: &str) -> Result<tokio_stream::wrappers::ReceiverStream<Result<v1::FetchChunk, Status>>, Status> {
+    fn release_binary(&self, sha256: &str) -> Result<Binary, Status> {
         let b = self.store.read(|s| s.release.as_ref().and_then(|r| [&r.worker, &r.manager].into_iter().flatten().find(|b| b.sha256 == sha256).cloned()));
-        let b = b.ok_or_else(|| Status::not_found("no binary of the cluster's release has that checksum"))?;
-        let bytes = get_blob(&self.data_dir, &b).ok_or_else(|| Status::unavailable("this manager does not have that binary yet"))?;
-        let (tx, rx) = tokio::sync::mpsc::channel(8);
-        tokio::spawn(async move {
-            for c in bytes.chunks(CHUNK) {
-                if tx.send(Ok(v1::FetchChunk { data: c.to_vec() })).await.is_err() {
-                    return;
-                }
-            }
-        });
-        Ok(tokio_stream::wrappers::ReceiverStream::new(rx))
+        b.ok_or_else(|| Status::not_found("no binary of the cluster's release has that checksum"))
     }
 
+    /// A binary of the release for a worker (WorkerSession.Fetch): from this manager's folder or, not copied here yet
+    /// (the release was just given to another manager), from another manager on the spot.
+    pub async fn binary_for_worker(&self, sha256: &str) -> Result<Vec<u8>, Status> {
+        let b = self.release_binary(sha256)?;
+        self.ensure_binary(&b).await.map_err(|e| Status::unavailable(format!("{e:#}")))
+    }
+
+    /// A binary of the release this manager has, streamed to another manager (ManagerPeer.Fetch). Never fetched
+    /// from a third: managers missing it would ask each other in circles.
+    pub fn serve_binary(&self, sha256: &str) -> Result<tokio_stream::wrappers::ReceiverStream<Result<v1::FetchChunk, Status>>, Status> {
+        let b = self.release_binary(sha256)?;
+        let bytes = get_blob(&self.data_dir, &b).ok_or_else(|| Status::unavailable("this manager does not have that binary yet"))?;
+        Ok(stream_bytes(bytes))
+    }
+}
+
+/// Bytes as a stream of FetchChunks.
+pub fn stream_bytes(bytes: Vec<u8>) -> tokio_stream::wrappers::ReceiverStream<Result<v1::FetchChunk, Status>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(8);
+    tokio::spawn(async move {
+        for c in bytes.chunks(CHUNK) {
+            if tx.send(Ok(v1::FetchChunk { data: c.to_vec() })).await.is_err() {
+                return;
+            }
+        }
+    });
+    tokio_stream::wrappers::ReceiverStream::new(rx)
+}
+
+impl Manager {
     /// The binary `b`, from this manager's folder or, missing, from another manager (checked, then kept).
     pub async fn ensure_binary(&self, b: &Binary) -> Result<Vec<u8>> {
         if let Some(bytes) = get_blob(&self.data_dir, b) {

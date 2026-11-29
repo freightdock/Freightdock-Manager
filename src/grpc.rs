@@ -154,7 +154,8 @@ impl WorkerSession for SessionSvc {
         let cert = peer.cert.as_ref().ok_or_else(|| Status::unauthenticated("a client certificate is needed"))?;
         let fp = sha256_hex(cert);
         m.store.read(|s| s.node_by_cert(&fp).map(|_| ())).ok_or_else(|| Status::permission_denied("this certificate is not an enrolled node's"))?;
-        Ok(Response::new(m.serve_binary(&req.into_inner().sha256)?))
+        let bytes = m.binary_for_worker(&req.into_inner().sha256).await?;
+        Ok(Response::new(crate::release::stream_bytes(bytes)))
     }
 
     /// A worker dialling back for a shell it was asked to open; only the node the certificate names, for its own.

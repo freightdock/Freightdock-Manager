@@ -1312,3 +1312,23 @@ async fn the_one_manager_left_of_three_brings_the_cluster_back_and_a_stale_one_i
     until("d a voter", || b.m.store.voters().len() == 2).await;
     d.m.store.propose(token("with d")).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_worker_gets_the_release_s_binary_from_its_manager_before_that_one_has_copied_it() {
+    use freightdock_manager::release::{Binary, Release, get_blob, put_blob};
+    let a = start(None).await;
+    let b = start(Some((&a.addr, issue(&a.m, true).await))).await;
+    until("b a voter", || a.m.store.voters().len() == 2).await;
+    // Given to a only, as `release fetch` through a's API does; b has not copied it yet.
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 253) as u8).collect();
+    let sum = put_blob(&a.m.data_dir, &bytes).unwrap();
+    let bin = Binary { sha256: sum.clone(), size: bytes.len() as u64 };
+    a.m.store.propose(Entry::ReleaseSet { release: Release { version: "9.0.0".into(), arch: "amd64".into(), worker: Some(bin.clone()), manager: None, source: "upload".into(), at: now_ms() } }).await.unwrap();
+    until("the release on b", || b.m.store.read(|s| s.release.is_some())).await;
+    assert!(get_blob(&b.m.data_dir, &bin).is_none(), "not copied yet");
+
+    assert_eq!(b.m.binary_for_worker(&sum).await.unwrap(), bytes, "copied from a on the spot");
+    assert!(get_blob(&b.m.data_dir, &bin).is_some(), "and kept");
+    let err = b.m.binary_for_worker(&"0".repeat(64)).await.unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound, "{err:?}");
+}
