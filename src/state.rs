@@ -52,6 +52,9 @@ pub enum Entry {
     /// A manager taken out of the cluster (before it leaves the Raft membership): its join no longer counts, so it
     /// is never made a voter again, nor heard, under that raft id.
     ManagerRemoved { raft_id: u64, at: Ms },
+    /// Ids for stacks made before stacks had them (`ClusterState::stack_ids_to_give`), proposed by the leader once
+    /// every manager knows ids. A stack that has one keeps it, and the counter moves past each id given.
+    StackIdsGiven { ids: BTreeMap<String, u32>, at: Ms },
     CommandCreated { command: CommandRecord },
     /// A stack made or changed from its Compose file. `placements` names the node of each workload it adds (and of
     /// each it has with no node); a workload already placed stays where it is. Refused, with nothing changed, when a
@@ -709,6 +712,10 @@ impl ServiceSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stack {
+    /// Its number, as Proxmox gives a VM one: from `FIRST_STACK_ID`, kept while it lives and never given again, so a
+    /// permission on it never reaches a stack made later under the same name. 0 only in a state written before ids.
+    #[serde(default)]
+    pub id: u32,
     pub name: String,
     /// The Compose file as given, to show and to edit.
     pub compose: String,
@@ -1140,6 +1147,39 @@ pub fn valid_container_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 63 && n.as_bytes()[0].is_ascii_alphanumeric() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// The first stack id, as Proxmox's first VM id.
+pub const FIRST_STACK_ID: u32 = 100;
+
+impl ClusterState {
+    /// The next stack id, taken.
+    fn give_stack_id(&mut self) -> u32 {
+        let used = self.stacks.values().map(|s| s.id).max().unwrap_or(0).saturating_add(1);
+        let id = self.next_stack_id.max(FIRST_STACK_ID).max(used);
+        self.next_stack_id = id.saturating_add(1);
+        id
+    }
+
+    /// The stack with this id.
+    pub fn stack_by_id(&self, id: u32) -> Option<&Stack> {
+        (id != 0).then(|| self.stacks.values().find(|s| s.id == id)).flatten()
+    }
+
+    /// Ids for the stacks that have none (made before ids), the oldest first, for the leader to propose.
+    pub fn stack_ids_to_give(&self) -> BTreeMap<String, u32> {
+        let mut without: Vec<&Stack> = self.stacks.values().filter(|s| s.id == 0).collect();
+        without.sort_by(|a, b| (a.created_at, &a.name).cmp(&(b.created_at, &b.name)));
+        let mut next = self.next_stack_id.max(FIRST_STACK_ID).max(self.stacks.values().map(|s| s.id).max().unwrap_or(0).saturating_add(1));
+        without
+            .into_iter()
+            .map(|s| {
+                let id = next;
+                next += 1;
+                (s.name.clone(), id)
+            })
+            .collect()
+    }
+}
+
 pub fn valid_stack_name(n: &str) -> bool {
     good_name(n, false)
 }
@@ -1193,6 +1233,9 @@ pub struct ClusterState {
     pub commands: BTreeMap<String, CommandRecord>,
     #[serde(default)]
     pub stacks: BTreeMap<String, Stack>,
+    /// The next stack id to give (`Stack::id`); 0 in a state written before ids, read as `FIRST_STACK_ID`.
+    #[serde(default)]
+    pub next_stack_id: u32,
     #[serde(default)]
     pub workloads: BTreeMap<String, Workload>,
     /// The latest recoveries, oldest first, at most `RECOVERY_HISTORY` (G7).
@@ -1619,6 +1662,19 @@ impl ClusterState {
             Entry::ManagerRemoved { raft_id, .. } => {
                 self.removed_managers.insert(*raft_id);
             }
+            Entry::StackIdsGiven { ids, .. } => {
+                for (name, id) in ids {
+                    let taken = self.stacks.values().any(|s| s.id == *id);
+                    if let Some(s) = self.stacks.get_mut(name)
+                        && s.id == 0
+                        && *id >= FIRST_STACK_ID
+                        && !taken
+                    {
+                        s.id = *id;
+                        self.next_stack_id = self.next_stack_id.max(id.saturating_add(1));
+                    }
+                }
+            }
             Entry::NodeFencing { node_id, state, provider, message, at } => {
                 let n = self.nodes.get_mut(node_id).ok_or(Rejected::NodeUnknown)?;
                 if !n.fencing.state.allows(*state) || *state == FenceState::Authorized {
@@ -1819,7 +1875,11 @@ impl ClusterState {
                     Some(list) => list.clone(),
                     None => self.stacks.get(name).map(|s| s.exposures.iter().filter(|e| services.contains_key(&e.service)).cloned().collect()).unwrap_or_default(),
                 };
-                self.stacks.insert(name.clone(), Stack { name: name.clone(), compose: compose.clone(), services: services.clone(), stopped: *stopped, created_at, updated_at: *at, net, exposures, nodes: nodes.clone(), volumes: volumes.clone(), options: options.clone() });
+                let id = match self.stacks.get(name).map(|s| s.id) {
+                    Some(id) if id != 0 => id,
+                    _ => self.give_stack_id(),
+                };
+                self.stacks.insert(name.clone(), Stack { id, name: name.clone(), compose: compose.clone(), services: services.clone(), stopped: *stopped, created_at, updated_at: *at, net, exposures, nodes: nodes.clone(), volumes: volumes.clone(), options: options.clone() });
             }
             Entry::StackPlaced { name, placements, at } => {
                 if placements.keys().any(|id| self.workloads.get(id).is_none_or(|w| w.stack != *name)) {
@@ -2469,6 +2529,47 @@ pub(crate) mod tests {
     pub fn next(s: &mut ClusterState, e: &Entry) -> Result<(), Rejected> {
         let i = s.applied + 1;
         s.apply_at(i, e)
+    }
+
+    #[test]
+    fn a_stack_gets_an_id_from_100_kept_when_it_is_deployed_again_and_never_given_again() {
+        let mut s = with_nodes(&["n1"]);
+        next(&mut s, &deploy("web", &[("a", spec("nginx", 1))], &[("web.a.1", "n1")])).unwrap();
+        next(&mut s, &deploy("db", &[("a", spec("postgres", 1))], &[("db.a.1", "n1")])).unwrap();
+        assert_eq!((s.stacks["web"].id, s.stacks["db"].id), (100, 101));
+        next(&mut s, &deploy("web", &[("a", spec("nginx", 2))], &[("web.a.1", "n1"), ("web.a.2", "n1")])).unwrap();
+        assert_eq!(s.stacks["web"].id, 100, "kept");
+        next(&mut s, &Entry::StackRemoved { name: "db".into(), at: 60 }).unwrap();
+        next(&mut s, &deploy("cache", &[("a", spec("redis", 1))], &[("cache.a.1", "n1")])).unwrap();
+        assert_eq!(s.stacks["cache"].id, 102, "101 was db's: a grant on it never reaches another stack");
+        assert_eq!(s.stack_by_id(100).map(|x| x.name.as_str()), Some("web"));
+        assert!(s.stack_by_id(101).is_none());
+    }
+
+    #[test]
+    fn stacks_made_before_ids_get_theirs_through_the_log_in_the_order_they_were_made() {
+        let mut s = with_nodes(&["n1"]);
+        next(&mut s, &deploy("zeta", &[("a", spec("nginx", 1))], &[("zeta.a.1", "n1")])).unwrap();
+        next(&mut s, &deploy("alpha", &[("a", spec("nginx", 1))], &[("alpha.a.1", "n1")])).unwrap();
+        // As an older manager left them: no ids, no counter.
+        for st in s.stacks.values_mut() {
+            st.id = 0;
+        }
+        s.stacks.get_mut("alpha").unwrap().created_at = 10;
+        s.next_stack_id = 0;
+        let old: Stack = serde_json::from_value({ let mut v = serde_json::to_value(&s.stacks["zeta"]).unwrap(); v.as_object_mut().unwrap().remove("id"); v }).unwrap();
+        assert_eq!(old.id, 0, "a stack written before ids reads as having none");
+
+        let ids = s.stack_ids_to_give();
+        assert_eq!(ids, [("alpha".to_string(), 100), ("zeta".to_string(), 101)].into_iter().collect(), "the oldest first");
+        next(&mut s, &Entry::StackIdsGiven { ids: ids.clone(), at: 70 }).unwrap();
+        assert_eq!((s.stacks["alpha"].id, s.stacks["zeta"].id), (100, 101));
+        assert!(s.stack_ids_to_give().is_empty());
+        // Given twice (two leaders, one after the other): the first stands.
+        next(&mut s, &Entry::StackIdsGiven { ids: [("alpha".to_string(), 500)].into_iter().collect(), at: 71 }).unwrap();
+        assert_eq!(s.stacks["alpha"].id, 100);
+        next(&mut s, &deploy("new", &[("a", spec("nginx", 1))], &[("new.a.1", "n1")])).unwrap();
+        assert_eq!(s.stacks["new"].id, 102);
     }
 
     #[test]

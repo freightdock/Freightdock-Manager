@@ -789,12 +789,12 @@ async fn stack(config: &Config, args: &[String]) -> Result<()> {
         }
         (Some("ls"), _) => {
             let v = call(config, Method::GET, "/v1/stacks", None).await?;
-            println!("{:<24} {:<8} {:>9}  SERVICES", "STACK", "STATE", "RUNNING");
+            println!("{:<5} {:<24} {:<8} {:>9}  SERVICES", "ID", "STACK", "STATE", "RUNNING");
             for s in v.as_array().into_iter().flatten() {
                 let w = s["workloads"].as_array().cloned().unwrap_or_default();
                 let up = w.iter().filter(|w| w["status"] == "running").count();
                 let services = s["services"].as_object().map(|m| m.keys().cloned().collect::<Vec<_>>().join(",")).unwrap_or_default();
-                println!("{:<24} {:<8} {:>9}  {services}", s["name"].as_str().unwrap_or(""), if s["stopped"] == true { "stopped" } else { "running" }, format!("{up}/{}", w.len()));
+                println!("{:<5} {:<24} {:<8} {:>9}  {services}", s["id"].as_u64().filter(|i| *i != 0).map(|i| i.to_string()).unwrap_or_else(|| "-".into()), s["name"].as_str().unwrap_or(""), if s["stopped"] == true { "stopped" } else { "running" }, format!("{up}/{}", w.len()));
             }
             Ok(())
         }

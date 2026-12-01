@@ -603,6 +603,9 @@ async fn a_deploy_s_description_env_selector_mode_and_names_are_kept_with_the_st
     let (_, b) = https(&a.m, &addr, "GET", "/v1/stacks", admin).await;
     let list: serde_json::Value = serde_json::from_str(&b).unwrap();
     assert_eq!(list[0]["description"], "The shop's database");
+    assert_eq!(list[0]["id"], 100, "the first stack's id");
+    let (s, b) = https(&a.m, &addr, "GET", "/v1/stacks/100", admin).await;
+    assert_eq!((s, serde_json::from_str::<serde_json::Value>(&b).unwrap()["name"].clone()), (200, serde_json::json!("shop")), "found by its id too");
     assert_eq!(list[0]["options"]["mode"]["kind"], "pinned");
     assert!(list[0]["options"].get("env").is_none(), "the env file only in the detail: {}", list[0]["options"]);
     let (_, b) = https(&a.m, &addr, "GET", "/v1/stacks/shop", admin).await;

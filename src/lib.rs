@@ -532,6 +532,27 @@ impl Manager {
         self.left_cluster() || self.cut_off_since.lock().expect("cut off lock").is_some_and(|at| at.elapsed() >= CUT_OFF_GRACE)
     }
 
+    /// On the leader: ids for the stacks made before stacks had them, once every manager runs a version that knows
+    /// `Entry::StackIdsGiven` (an older one could not read it).
+    pub async fn give_stack_ids(&self) {
+        if !self.store.is_leader() {
+            return;
+        }
+        let ids = self.store.read(|s| s.stack_ids_to_give());
+        if ids.is_empty() {
+            return;
+        }
+        let versions: Vec<Option<String>> = self.upgrade_facts().managers.into_values().map(|m| m.version).collect();
+        if !stack_ids_known(&versions) {
+            return;
+        }
+        let n = ids.len();
+        match self.store.propose(Entry::StackIdsGiven { ids, at: now_ms() }).await {
+            Ok(_) => tracing::info!("gave {n} stacks made before ids theirs"),
+            Err(e) => tracing::debug!("giving stacks their ids: {e:#}"),
+        }
+    }
+
     /// Whether this manager was removed from the cluster (`manager rm`) and has stopped taking part in it.
     pub fn left_cluster(&self) -> bool {
         self.left.load(std::sync::atomic::Ordering::Relaxed)
@@ -686,6 +707,14 @@ async fn join_cluster(j: &Join, raft_id: u64, addr: &str, ca_dir: &std::path::Pa
     Ok(())
 }
 
+/// The first version whose managers know stack ids (`Entry::StackIdsGiven`).
+pub const STACK_IDS_SINCE: &str = "1.2.0";
+
+/// Whether every manager, each heard with its version, knows stack ids.
+pub fn stack_ids_known(versions: &[Option<String>]) -> bool {
+    versions.iter().all(|v| v.as_deref().is_some_and(|v| admin::version_ok(v) && !admin::older(v, STACK_IDS_SINCE)))
+}
+
 /// The manager's periodic work, until the process ends.
 pub async fn housekeeping(m: Arc<Manager>) {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -722,6 +751,7 @@ pub async fn housekeeping(m: Arc<Manager>) {
         m.upgrade_round().await;
         if ticks.is_multiple_of(5) {
             m.sync_release().await;
+            m.give_stack_ids().await;
         }
         m.recover_round().await;
         if ticks.is_multiple_of(prepull::EVERY_S) {
@@ -791,5 +821,19 @@ pub async fn serve_admin_tls(m: Arc<Manager>, listener: tokio::net::TcpListener)
                 tracing::debug!("API connection from {addr}: {e}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stack_ids_known;
+
+    #[test]
+    fn stack_ids_are_given_only_once_every_manager_knows_them() {
+        let v = |x: &[Option<&str>]| x.iter().map(|o| o.map(str::to_string)).collect::<Vec<_>>();
+        assert!(stack_ids_known(&v(&[Some("1.2.0"), Some("1.3.1")])));
+        assert!(!stack_ids_known(&v(&[Some("1.2.0"), Some("1.1.2")])), "one older");
+        assert!(!stack_ids_known(&v(&[Some("1.2.0"), None])), "one not heard");
+        assert!(!stack_ids_known(&v(&[Some("edge")])), "not a version");
     }
 }

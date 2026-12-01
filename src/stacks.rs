@@ -791,7 +791,7 @@ pub(crate) mod tests {
         // Off it (the range full) Docker publishes the port on the node, once.
         for n in 1..=254u8 {
             let name = format!("s{n}");
-            s.stacks.insert(name.clone(), crate::state::Stack { name, compose: String::new(), services: BTreeMap::new(), stopped: false, created_at: 0, updated_at: 0, net: Some(n), exposures: vec![], nodes: vec![] , volumes: Default::default(), options: Default::default() });
+            s.stacks.insert(name.clone(), crate::state::Stack { id: 0, name, compose: String::new(), services: BTreeMap::new(), stopped: false, created_at: 0, updated_at: 0, net: Some(n), exposures: vec![], nodes: vec![] , volumes: Default::default(), options: Default::default() });
         }
         let p = place(&s, "web", &svc(&[("x", published("nginx", 2, 8080))]), &eligible(&["a", "b"]), &[]).unwrap();
         assert_ne!(p["web.x.1"], p["web.x.2"]);

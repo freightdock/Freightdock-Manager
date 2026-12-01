@@ -1536,7 +1536,7 @@ fn stack_json(m: &Manager, s: &crate::state::ClusterState, st: &crate::state::St
         })
         .collect();
     let services: serde_json::Map<String, Value> = st.services.iter().map(|(k, v)| (k.clone(), json!({ "image": v.image, "replicas": v.replicas, "ports": v.ports, "ha": v.ha, "name": v.name, "restart": v.restart, "limits": v.limits, "placement": { "constraints": v.placement.constraints.iter().map(ToString::to_string).collect::<Vec<_>>(), "prefer": v.placement.prefer.iter().map(ToString::to_string).collect::<Vec<_>>(), "spread": v.placement.spread, "reserve": v.placement.reserve } }))).collect();
-    let mut v = json!({ "name": st.name, "subnet": s.subnet(&st.name), "stopped": st.stopped, "created_at": st.created_at, "updated_at": st.updated_at, "services": services, "workloads": workloads, "options": options_json(&st.options, false), "description": st.options.description, "exposures": st.exposures, "nodes": st.nodes, "volumes": st.volumes.iter().map(|(k, v)| (k.clone(), json!({ "storage": v.storage, "dir": v.dir(&st.name, k), "access": v.access, "holder": s.leases.get(&format!("{}/{k}", st.name)).map(|l| &l.node_id) }))).collect::<serde_json::Map<String, Value>>() });
+    let mut v = json!({ "id": st.id, "name": st.name, "subnet": s.subnet(&st.name), "stopped": st.stopped, "created_at": st.created_at, "updated_at": st.updated_at, "services": services, "workloads": workloads, "options": options_json(&st.options, false), "description": st.options.description, "exposures": st.exposures, "nodes": st.nodes, "volumes": st.volumes.iter().map(|(k, v)| (k.clone(), json!({ "storage": v.storage, "dir": v.dir(&st.name, k), "access": v.access, "holder": s.leases.get(&format!("{}/{k}", st.name)).map(|l| &l.node_id) }))).collect::<serde_json::Map<String, Value>>() });
     if with_compose {
         v["compose"] = json!(st.compose);
         v["options"] = options_json(&st.options, true);
@@ -1551,7 +1551,8 @@ async fn stacks(State(m): State<Arc<Manager>>, h: HeaderMap) -> R<Json<Value>> {
 
 async fn stack(State(m): State<Arc<Manager>>, h: HeaderMap, Path(name): Path<String>) -> R<Json<Value>> {
     authed(&m, &h)?;
-    m.store.read(|s| s.stacks.get(&name).map(|st| stack_json(&m, s, st, true))).map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such stack".into()))
+    // By name, else by id (a stack named only with digits is found by its name first).
+    m.store.read(|s| s.stacks.get(&name).or_else(|| name.parse().ok().and_then(|id| s.stack_by_id(id))).map(|st| stack_json(&m, s, st, true))).map(Json).ok_or(ApiError(StatusCode::NOT_FOUND, "no such stack".into()))
 }
 
 /// The UI as the managers run it (G8.5): its image, where it is and how it is, or `{"enabled": false}`.

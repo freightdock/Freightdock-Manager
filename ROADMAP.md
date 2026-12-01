@@ -170,6 +170,10 @@ Ranked inside the goal:
        custom name ... a description"): `StackOptions` kept with the stack, applied over the file
        (`compose::apply_options`): description, env file, label selector, mode (stateless, pinned, shared storage),
        container names; in the API, the CLI and the UI's deployer.
+7. [x] (2026-12-01, owner's wish: "stacks had its own ID in the same way proxmox has VMID") A stack has a number
+       from 100, kept while it lives and never given again, so a permission on it never reaches a stack made later
+       under the same name. Stacks made before get theirs through the log (`StackIdsGiven`, oldest first), proposed
+       by the leader once every manager knows ids. `GET /v1/stacks/{name|id}`; `stack ls` shows it.
 
 ## G5: Scheduling and labels
 

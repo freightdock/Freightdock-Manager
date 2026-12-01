@@ -336,6 +336,10 @@ the stack's env file, as is an environment name given with no value. A workload 
 constraints (its labels changed) is put on one that does, by the leader, without a deploy; one with nowhere to go
 stays. The CLI: `freightdock-manager stack deploy|ls|ps|start|stop|restart|rm`.
 
+Each stack has a number, as a Proxmox VM has one: the first is 100, a stack keeps its number while it lives, and a
+number is never given again, so a permission given on a stack never reaches another made later under its name.
+`stack ls` shows it, and `GET /v1/stacks/{id}` finds a stack by it.
+
 A deploy may give options beside the file, kept with the stack, each left out as it was: `--description <text>`,
 `--env-file <file>`, `--selector zone=a,disk!=hdd` (node labels every workload needs), `--mode
 stateless|pinned|shared:<storage>|file` (every workload moves with local volumes; waits for its node; moves with its
