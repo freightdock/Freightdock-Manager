@@ -552,6 +552,11 @@ async fn a_compose_file_is_checked_before_it_is_deployed_on_the_nodes_chosen_for
     assert_eq!(s, 200, "{b}");
     assert_eq!((v["services"]["web"]["ports"][0]["host_port"].as_u64(), v["services"]["web"]["ports"][0]["container_port"].as_u64()), (Some(8080), Some(80)), "the ports it asks for, to expose on the pool");
     assert!(v["services"]["db"]["ports"].as_array().unwrap().is_empty());
+    assert_eq!(v["host_mounts"], serde_json::json!([]), "nothing of the node's own");
+    let binds = r#"services:\n  web:\n    image: nginx\n    volumes: [\"/srv/site:/usr/share/nginx/html:ro\", \"cache:/cache\", {type: bind, source: /, target: /host}]\n"#;
+    let (s, b) = https_with(&a.m, &addr, "POST", "/v1/stack-check", admin, &format!(r#"{{"name":"app","compose":"{binds}"}}"#)).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&b).unwrap()["host_mounts"], serde_json::json!(["/", "/srv/site"]), "the node's paths it mounts, for the UI to hold to Stack.HostMount");
     assert_eq!(v["nodes"], serde_json::json!(["n1"]), "a node by its hostname too");
     assert!(v["unplaced"].as_str().unwrap().contains("none of the nodes chosen"), "{b}");
     assert!(a.m.store.read(|s| s.stacks.is_empty()), "a check deploys nothing");

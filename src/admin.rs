@@ -1752,7 +1752,9 @@ async fn stack_check(State(m): State<Arc<Manager>>, h: HeaderMap, Json(b): Json<
         Err(why) => (Value::Null, json!(why)),
     };
     let exists = m.store.read(|s| s.stacks.contains_key(&name));
-    Ok(Json(json!({ "name": name, "exists": exists, "services": services, "warnings": r.parsed.warnings, "nodes": r.nodes, "placements": placements, "unplaced": unplaced, "volumes": r.parsed.volumes, "options": options_json(&r.options, true) })))
+    // The node's own paths it mounts: the one way a stack reaches its node, which the UI holds to a privilege.
+    let host_mounts: std::collections::BTreeSet<&str> = r.parsed.services.values().flat_map(|s| s.volumes.iter()).filter_map(|v| v.split(':').next()).filter(|src| src.starts_with('/')).collect();
+    Ok(Json(json!({ "name": name, "exists": exists, "services": services, "host_mounts": host_mounts, "warnings": r.parsed.warnings, "nodes": r.nodes, "placements": placements, "unplaced": unplaced, "volumes": r.parsed.volumes, "options": options_json(&r.options, true) })))
 }
 
 /// Makes or changes a stack from a Compose file: its new workloads are placed on connected nodes with Docker (the
