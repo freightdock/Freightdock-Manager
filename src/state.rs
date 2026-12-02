@@ -712,7 +712,7 @@ impl ServiceSpec {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stack {
-    /// Its number, as Proxmox gives a VM one: from `FIRST_STACK_ID`, kept while it lives and never given again, so a
+    /// Its number: from `FIRST_STACK_ID`, kept while it lives and never given again, so a
     /// permission on it never reaches a stack made later under the same name. 0 only in a state written before ids.
     #[serde(default)]
     pub id: u32,
@@ -1147,7 +1147,7 @@ pub fn valid_container_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 63 && n.as_bytes()[0].is_ascii_alphanumeric() && n.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The first stack id, as Proxmox's first VM id.
+/// The first stack id.
 pub const FIRST_STACK_ID: u32 = 100;
 
 impl ClusterState {
